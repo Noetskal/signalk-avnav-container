@@ -110,4 +110,6 @@ entry under *Webapps* and forwards to AvNav.
 
 ## License
 
-MIT
+MIT. `public/icon.png` is the icon of
+[AvNav](https://github.com/wellenvogel/avnav), Copyright (c) 2013-2016 Andreas
+Vogel, also under the MIT License.
