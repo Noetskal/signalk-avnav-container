@@ -232,6 +232,11 @@
             h('span', { style: { ...S.dot, background: item.status === 'NMEA' ? GREEN : item.status === 'ERROR' ? RED : AMBER } }),
             h('span', { style: { flex: '0 0 60px', fontWeight: 500 } }, REPORTS[item.name]),
             h('span', { style: { ...S.meta, flex: 1, minWidth: 0 } }, item.info)))),
+        // AvNav reads without its login, so Signal K has to allow that.
+        reports.length > 0 && state.signalk.some(item => item.name !== 'authentication' && item.info.includes('HTTP Error 401')) && h('div', { role: 'alert', style: { ...S.notice, ...S.warn } },
+          'Signal K refuses to let AvNav read data. AvNav only uses its login for sending, so enable “Allow Readonly Access” in the ',
+          h('a', { href: '/admin/#/security/settings' }, 'Signal K security settings'),
+          '. Everyone on your network can then read Signal K data without logging in, but not change it.'),
         state && state.container && h('div', { style: S.actions },
           reachable
             ? h('a', { href: `http://${window.location.hostname}:${state.port}/`, target: '_blank', rel: 'noopener', style: { ...S.button, ...S.primary } }, 'Open AvNav')

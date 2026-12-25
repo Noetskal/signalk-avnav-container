@@ -235,6 +235,12 @@ test('panel state shows AvNav without passing on the password', async t => {
     lastUpdateCheck: null
   });
   assert.deepEqual((await request('GET /log')).body, { lines: ['line'] });
+  assert.deepEqual((await request('GET /webapp')).body, {
+    port: 8085,
+    localOnly: true,
+    ready: true,
+    text: 'Waiting for AvNav'
+  });
 });
 
 test('update from the panel', async t => {
@@ -251,4 +257,23 @@ test('update from the panel', async t => {
   assert.equal(code, 200);
   assert.equal(body.version, null);
   assert.equal(calls[1][1].autoUpdateOnFloatingTag, true);
+});
+
+test('AvNav keeps running when the server shuts down', async t => {
+  const { start, plugin, names } = await setup(t);
+  await start({});
+  await plugin.stop({ reason: 'shutdown' });
+  assert.deepEqual(names(), ['ensureRunning']);
+});
+
+test('starts AvNav again if an earlier stop still takes effect', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let state = 'running';
+  const { start, names } = await setup(t, { getState: async () => state });
+  await start({ autoUpdate: false });
+  await new Promise(setImmediate);
+  state = 'stopped';
+  t.mock.timers.tick(20_000);
+  for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+  assert.deepEqual(names(), ['ensureRunning', 'ensureRunning']);
 });

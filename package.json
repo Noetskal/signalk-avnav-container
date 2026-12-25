@@ -1,17 +1,19 @@
 {
   "name": "signalk-avnav-container",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "AvNav container integration for Signal K",
   "main": "dist/index.js",
   "keywords": [
     "signalk-node-server-plugin",
     "signalk-plugin-configurator",
+    "signalk-webapp",
     "signalk-category-chart-plotters",
     "avnav",
     "container"
   ],
   "signalk": {
     "displayName": "AvNav",
+    "appIcon": "./icon.svg",
     "requires": [
       "signalk-container"
     ]

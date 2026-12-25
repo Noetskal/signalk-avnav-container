@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AvNav</title>
+  <link rel="icon" href="icon.svg">
+  <style>
+    body { display: grid; place-content: center; justify-items: center; gap: 16px; min-height: 100vh; margin: 0; padding: 0 24px; box-sizing: border-box; font: 16px system-ui, sans-serif; text-align: center; color: #333; background: #f8f9fa }
+    img { width: 72px }
+    p { margin: 0; max-width: 420px }
+    a { color: #2563eb }
+  </style>
+</head>
+<body>
+  <img src="icon.svg" alt="">
+  <p id="text" role="status">Opening AvNav…</p>
+  <a id="link" hidden></a>
+  <script>
+    // Entry in the Signal K webapp list: forwards to AvNav, which has its own port.
+    const SETTINGS = ['Open plugin settings', '/admin/#/serverConfiguration/plugins/signalk-avnav-container']
+
+    function show (text, [label, href] = []) {
+      document.getElementById('text').textContent = text
+      const link = document.getElementById('link')
+      link.hidden = !href
+      if (href) {
+        link.textContent = label
+        link.href = href
+      }
+    }
+
+    async function open () {
+      try {
+        const res = await fetch('/plugins/signalk-avnav-container/webapp', { credentials: 'include' })
+        if (res.status === 401 || res.status === 403) {
+          return show('Please log in to Signal K first.', ['Log in', '/admin/#/login'])
+        }
+        if (!res.ok) throw new Error()
+        const { port, ready, localOnly, text } = await res.json()
+
+        if (localOnly && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
+          return show('AvNav is only available on the device running Signal K. Set “Reachable from” to “Whole network” to open it here.', SETTINGS)
+        }
+        const url = `http://${location.hostname}:${port}/`
+        if (ready) return location.replace(url)
+        show(text, port ? ['Open anyway', url] : SETTINGS)
+      } catch {
+        show('Signal K is not reachable.')
+      }
+      setTimeout(open, 2000)
+    }
+    open()
+  </script>
+</body>
+</html>

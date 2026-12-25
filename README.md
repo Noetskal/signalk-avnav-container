@@ -39,7 +39,8 @@ With npm 12 or newer, add `--allow-git=all`. Then restart Signal K.
 
 Enable the plugin under *Server → Plugin Config → AvNav Daily Container*. The
 first start downloads about 300 MB. Then set *Reachable from* to *Whole network*
-to open AvNav from other devices, and press *Open AvNav*.
+to open AvNav from other devices, and press *Open AvNav*. AvNav is also listed
+under *Webapps* in Signal K.
 
 ## Settings
 
@@ -56,6 +57,11 @@ and offers *Open AvNav*, *Update now* and *Show log*.
 | Access to devices (/dev) | off | for o-charts and devices connected to AvNav |
 | AvNav image tag | `latest` | or a fixed build such as `20261112` |
 | AvNav data directory | `avnav-data` | relative to `~/.signalk/plugin-config-data/signalk-avnav-container/`, or absolute |
+
+### Start and stop
+
+AvNav keeps running while Signal K restarts or is stopped. To stop AvNav, disable
+the plugin.
 
 ### Automatic updates
 
@@ -75,6 +81,10 @@ previous file is kept as `backups/avnav_server.xml.bak`.
 
 - Leave **Signal K host** empty for the Signal K server that runs this plugin. Its
   port is then detected as well.
+- If AIS, charts or position fail with `HTTP Error 401`, enable *Allow Readonly
+  Access* under *Security → Settings* in Signal K. AvNav reads data without its
+  login and only uses it for sending. Everyone on your network can then read
+  Signal K data without logging in.
 - **Send waypoints and alarms** needs the username and password of a Signal K user with write
   permission, because AvNav cannot read Signal K's credentials from inside its
   container. The password is stored in plain text in the plugin configuration
@@ -95,7 +105,8 @@ npm test
 ```
 
 `src/handler.ts` edits `avnav_server.xml`, `src/index.ts` controls the container and
-`public/remoteEntry.js` is the configuration panel.
+`public/remoteEntry.js` is the configuration panel. `public/index.html` is the
+entry under *Webapps* and forwards to AvNav.
 
 ## License
 

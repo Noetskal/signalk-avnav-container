@@ -19,6 +19,8 @@ const DEFAULT_TAG = 'latest';
 const DEFAULT_PORT = 8080;
 const DEFAULT_DATA_DIR = 'avnav-data';
 const UPDATE_POLL_MS = 60_000;
+// Longer than the 10 s the runtime gives a container to stop.
+const STOP_GRACE_MS = 20_000;
 
 interface PluginOptions {
   port?: number;
@@ -81,6 +83,8 @@ type Handler = (req: Request, res: Response) => void;
 interface Router {
   get(path: string, handler: Handler): void;
   post(path: string, handler: Handler): void;
+  /** Opens routes to users who are not admins; missing in older servers. */
+  access?(level: 'readonly'): Pick<Router, 'get'>;
 }
 
 /** What the current start has brought up; used by the panel and by updates. */
@@ -88,6 +92,7 @@ interface Running {
   manager: ContainerManager;
   config: Record<string, unknown>;
   port: number;
+  localOnly: boolean;
   signal: AbortSignal;
 }
 
@@ -326,6 +331,25 @@ export = (app: SignalKApp) => {
   }
 
   /**
+   * A stop requested before a server restart can still be in progress. The
+   * container then counts as running at first and exits shortly after.
+   */
+  async function ensureStillRunning(active: Running): Promise<void> {
+    const { manager, config, signal } = active;
+    await sleep(STOP_GRACE_MS, undefined, { signal, ref: false });
+    if ((await manager.getState(CONTAINER_NAME)) === 'running') return;
+
+    await enqueue(signal, async () => {
+      signal.throwIfAborted();
+      try {
+        await manager.ensureRunning(CONTAINER_NAME, config);
+      } finally {
+        if (!enabled) await manager.stop(CONTAINER_NAME);
+      }
+    });
+  }
+
+  /**
    * Pulls the image and replaces the container if it differs.
    *
    * updateAvailable cannot be relied on: signalk-container (1.38.4) looks the
@@ -435,8 +459,13 @@ export = (app: SignalKApp) => {
       : (options.port ?? DEFAULT_PORT);
     setStatus(runningOn(port));
 
-    const active = { manager, config, port, signal };
+    const localOnly = !options.hostNetwork && !options.bindAll;
+    const active = { manager, config, port, localOnly, signal };
     running = active;
+
+    ensureStillRunning(active).catch((error: unknown) => {
+      if (!signal.aborted) app.error(`Container check failed: ${error}`);
+    });
 
     if (options.autoUpdate ?? true) {
       followUpdates(active).catch((error: unknown) => {
@@ -462,6 +491,20 @@ export = (app: SignalKApp) => {
       ...avnav,
       lastUpdateCheck:
         manager.updates.getLastResult(PLUGIN_ID)?.lastSuccessfulCheckAt ?? null
+    };
+  }
+
+  /** What public/index.html needs to forward to AvNav. */
+  async function webapp(): Promise<Record<string, unknown>> {
+    if (!running) return { ready: false, text: status.text };
+
+    const { port, localOnly } = running;
+    const { version } = await queryAvnav(port);
+    return {
+      port,
+      localOnly,
+      ready: version !== null,
+      text: status.failed ? status.text : 'Waiting for AvNav'
     };
   }
 
@@ -493,12 +536,16 @@ export = (app: SignalKApp) => {
       // replaces the container itself if necessary.
       if (reason === 'restart') return;
 
+      // AvNav keeps running while the server restarts. Stopping it takes longer
+      // than the server has for its shutdown.
+      if (reason === 'shutdown') return;
+
       enabled = false;
       status = { text: 'Stopped', failed: false };
       await manager?.stop(CONTAINER_NAME);
     },
 
-    /** Routes for the configuration panel in public/remoteEntry.js. */
+    /** Routes for the pages in public/. */
     registerWithRouter(router: Router): void {
       const answer =
         (action: () => Promise<unknown>): Handler =>
@@ -509,6 +556,7 @@ export = (app: SignalKApp) => {
           );
         };
 
+      (router.access?.('readonly') ?? router).get('/webapp', answer(webapp));
       router.get('/schema', answer(async () => schema));
       router.get('/state', answer(snapshot));
       router.get(
