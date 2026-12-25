@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+import { queryAvnav } from './avnav';
 import {
   CONFIG_FILE,
   HANDLER_FIELDS,
@@ -36,7 +37,7 @@ interface UpdateCheckResult {
   lastSuccessfulCheckAt: string | null;
 }
 
-/** Der hier genutzte Teil der API von signalk-container. */
+/** The part of the signalk-container API used here. */
 interface ContainerManager {
   whenReady(): Promise<void>;
   getRuntime(): unknown;
@@ -46,6 +47,9 @@ interface ContainerManager {
   ensureRunning(name: string, config: Record<string, unknown>): Promise<void>;
   start(name: string): Promise<void>;
   stop(name: string): Promise<void>;
+  imageExists(image: string): Promise<boolean>;
+  getState(name: string): Promise<string>;
+  getLogs(name: string, options: { tail: number }): Promise<string[]>;
   updates: {
     register(registration: Record<string, unknown>): void;
     unregister(pluginId: string): void;
@@ -63,6 +67,30 @@ interface SignalKApp {
   config?: { settings?: { port?: number } };
 }
 
+interface Request {
+  is(type: string): unknown;
+}
+
+interface Response {
+  status(code: number): Response;
+  json(body: unknown): void;
+}
+
+type Handler = (req: Request, res: Response) => void;
+
+interface Router {
+  get(path: string, handler: Handler): void;
+  post(path: string, handler: Handler): void;
+}
+
+/** What the current start has brought up; used by the panel and by updates. */
+interface Running {
+  manager: ContainerManager;
+  config: Record<string, unknown>;
+  port: number;
+  signal: AbortSignal;
+}
+
 declare global {
   var __signalk_containerManager: ContainerManager | undefined;
 }
@@ -73,15 +101,14 @@ const schema = {
     port: {
       type: 'integer',
       title: 'AvNav web port',
-      description: 'Ignored in host mode, where AvNav always uses 8080.',
       default: DEFAULT_PORT,
       minimum: 1,
       maximum: 65535
     },
     mapOchartsPort: {
       type: 'boolean',
-      title: 'Expose OChartsNG port 8083',
-      description: 'Needed for o-charts in bridge mode. Ignored in host mode.',
+      title: 'Open port 8083',
+      description: 'Needed for o-charts.',
       default: false
     },
     bindAll: {
@@ -108,10 +135,8 @@ const schema = {
     },
     passDev: {
       type: 'boolean',
-      title: 'Pass /dev to the container',
-      description:
-        'Needed for the OchartsNG plugin in AvNav and for data from ' +
-        'external devices.',
+      title: 'Access to devices (/dev)',
+      description: 'Needed for o-charts and devices connected to AvNav.',
       default: false
     },
     imageTag: {
@@ -124,9 +149,7 @@ const schema = {
       type: 'boolean',
       title: 'Update AvNav automatically',
       description:
-        'signalk-container looks for a newer image at its update check ' +
-        'interval; AvNav restarts briefly when one is installed. ' +
-        'When disabled, the downloaded image is kept.',
+        'AvNav restarts briefly when a new version is installed.',
       default: true
     },
     handler: {
@@ -151,7 +174,7 @@ const uiSchema = {
   handler: { password: { 'ui:widget': 'password' } }
 };
 
-/** Wartet auf signalk-container; die Startreihenfolge ist nicht garantiert. */
+/** Waits for signalk-container; the start order of plugins is not guaranteed. */
 async function getManager(signal: AbortSignal): Promise<ContainerManager> {
   const deadline = Date.now() + 30_000;
 
@@ -173,8 +196,8 @@ async function getManager(signal: AbortSignal): Promise<ContainerManager> {
 }
 
 /**
- * Pfad des Datenverzeichnisses aus Sicht des Hosts. Weicht nur ab, wenn
- * Signal K selbst in einem Container läuft.
+ * The data directory as the host sees it. Only differs when Signal K itself
+ * runs in a container.
  */
 async function getHostPath(
   manager: ContainerManager,
@@ -219,7 +242,7 @@ function containerConfig(
 
   if (options.passDev) {
     config.devices = ['/dev'];
-    // AvNav läuft nicht als root und braucht die Gruppe für serielle Geräte.
+    // AvNav does not run as root and needs the group for serial devices.
     config.groupAdd = ['dialout'];
   }
 
@@ -248,7 +271,7 @@ function resolveHandlerOptions(
   };
 }
 
-/** Wartet, bis AvNav beim ersten Start seine Konfiguration geschrieben hat. */
+/** Waits until AvNav has written its configuration on the first start. */
 async function waitForConfig(
   dataDir: string,
   signal: AbortSignal
@@ -269,12 +292,27 @@ async function waitForConfig(
   throw new Error(`No Signal K handler found in ${file}`);
 }
 
+const runningOn = (port: number) => `AvNav running on port ${port}`;
+
 export = (app: SignalKApp) => {
   let enabled = false;
   let abort = new AbortController();
   let current: Promise<void> = Promise.resolve();
+  let running: Running | null = null;
+  let status = { text: 'Not started', failed: false };
 
-  /** Nach allem, was noch läuft, damit sich Start und Update nicht stören. */
+  function setStatus(text: string): void {
+    status = { text, failed: false };
+    app.setPluginStatus(text);
+  }
+
+  function setError(text: string): void {
+    status = { text, failed: true };
+    app.error(text);
+    app.setPluginError(text);
+  }
+
+  /** Runs after everything still in progress, so start and update never mix. */
   function enqueue(signal: AbortSignal, job: () => Promise<void>): Promise<void> {
     current = current.then(job).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
@@ -282,36 +320,53 @@ export = (app: SignalKApp) => {
         app.debug(`Cancelled: ${message}`);
         return;
       }
-      app.error(message);
-      app.setPluginError(message);
+      setError(message);
     });
     return current;
   }
 
   /**
-   * signalk-container prüft regelmäßig auf ein neues Image, tauscht den
-   * Container aber nicht selbst aus. Nach jeder Prüfung übernimmt das
-   * ensureRunning, das nur bei einem anderen Image etwas tut.
+   * Pulls the image and replaces the container if it differs.
    *
-   * Auf updateAvailable ist kein Verlass: signalk-container (1.38.4) sucht den
-   * Container dafür ohne sein Präfix "sk-" und meldet immer "up-to-date".
+   * updateAvailable cannot be relied on: signalk-container (1.38.4) looks the
+   * container up without its "sk-" prefix and always reports "up-to-date".
    */
-  async function followUpdates(
-    manager: ContainerManager,
-    config: Record<string, unknown>,
-    signal: AbortSignal
-  ): Promise<void> {
+  function installUpdate(active: Running): Promise<void> {
+    const { manager, config, port, signal } = active;
+
+    return enqueue(signal, async () => {
+      signal.throwIfAborted();
+      try {
+        await manager.ensureRunning(CONTAINER_NAME, {
+          ...config,
+          autoUpdateOnFloatingTag: true
+        });
+      } finally {
+        if (!enabled) await manager.stop(CONTAINER_NAME);
+      }
+      signal.throwIfAborted();
+      setStatus(runningOn(port));
+    });
+  }
+
+  /**
+   * signalk-container regularly checks for a new image but does not replace the
+   * container itself. That happens here, after each of its checks.
+   */
+  async function followUpdates(active: Running): Promise<void> {
+    const { manager, config, signal } = active;
+
     manager.updates.register({
       pluginId: PLUGIN_ID,
       containerName: CONTAINER_NAME,
       image: IMAGE,
       currentTag: () => config.tag,
-      // Tags ohne Versionsnummer vergleicht signalk-container per Image-ID.
+      // Tags without a version number are compared by image ID.
       versionSource: { fetch: async () => ({ kind: 'digest', remoteDigest: '' }) }
     });
 
     const lastCheck = () => manager.updates.getLastResult(PLUGIN_ID);
-    // Ein gespeichertes Ergebnis von früher löst nichts aus.
+    // A result stored by an earlier server run triggers nothing.
     let handled = lastCheck()?.lastSuccessfulCheckAt;
 
     for (;;) {
@@ -321,24 +376,13 @@ export = (app: SignalKApp) => {
       if (!checked || checked === handled) continue;
       handled = checked;
 
-      await enqueue(signal, async () => {
-        signal.throwIfAborted();
-        try {
-          await manager.ensureRunning(CONTAINER_NAME, {
-            ...config,
-            autoUpdateOnFloatingTag: true
-          });
-        } finally {
-          if (!enabled) await manager.stop(CONTAINER_NAME);
-        }
-        signal.throwIfAborted();
+      await installUpdate(active);
 
-        // Anzeige in signalk-container nach dem Austausch auffrischen.
-        if (lastCheck()?.updateAvailable) {
-          const result = await manager.updates.checkOne(PLUGIN_ID);
-          handled = result.lastSuccessfulCheckAt;
-        }
-      });
+      // Refresh what signalk-container shows after the replacement.
+      if (lastCheck()?.updateAvailable && !signal.aborted) {
+        const result = await manager.updates.checkOne(PLUGIN_ID);
+        handled = result.lastSuccessfulCheckAt;
+      }
     }
   }
 
@@ -347,7 +391,7 @@ export = (app: SignalKApp) => {
     signal: AbortSignal
   ): Promise<void> {
     signal.throwIfAborted();
-    app.setPluginStatus('Starting AvNav');
+    setStatus('Starting AvNav');
 
     const manager = await getManager(signal);
     const dataDir = path.resolve(
@@ -359,6 +403,9 @@ export = (app: SignalKApp) => {
     signal.throwIfAborted();
 
     try {
+      if (!(await manager.imageExists(`${IMAGE}:${config.tag}`))) {
+        setStatus('Downloading AvNav, this can take a while');
+      }
       await manager.ensureRunning(CONTAINER_NAME, config);
       signal.throwIfAborted();
 
@@ -366,7 +413,7 @@ export = (app: SignalKApp) => {
         const handler = resolveHandlerOptions(app, options);
         const xml = await waitForConfig(dataDir, signal);
 
-        // AvNav nur anhalten, wenn sich wirklich etwas ändert.
+        // Only stop AvNav if something really changes.
         if (updateHandlerXml(xml, handler) !== xml) {
           await manager.stop(CONTAINER_NAME);
           try {
@@ -378,22 +425,44 @@ export = (app: SignalKApp) => {
         }
       }
     } finally {
-      // Während des Starts deaktiviert: Der Container darf nicht weiterlaufen.
+      // Disabled during the start: the container must not keep running.
       if (!enabled) await manager.stop(CONTAINER_NAME);
     }
 
     signal.throwIfAborted();
-    app.setPluginStatus(
-      `AvNav running on port ${
-        options.hostNetwork ? DEFAULT_PORT : (options.port ?? DEFAULT_PORT)
-      }`
-    );
+    const port = options.hostNetwork
+      ? DEFAULT_PORT
+      : (options.port ?? DEFAULT_PORT);
+    setStatus(runningOn(port));
+
+    const active = { manager, config, port, signal };
+    running = active;
 
     if (options.autoUpdate ?? true) {
-      followUpdates(manager, config, signal).catch((error: unknown) => {
+      followUpdates(active).catch((error: unknown) => {
         if (!signal.aborted) app.error(`Automatic update stopped: ${error}`);
       });
     }
+  }
+
+  async function snapshot(): Promise<Record<string, unknown>> {
+    if (!running) return { enabled, ...status };
+
+    const { manager, port } = running;
+    const [container, avnav] = await Promise.all([
+      manager.getState(CONTAINER_NAME),
+      queryAvnav(port)
+    ]);
+
+    return {
+      enabled,
+      ...status,
+      container,
+      port,
+      ...avnav,
+      lastUpdateCheck:
+        manager.updates.getLastResult(PLUGIN_ID)?.lastSuccessfulCheckAt ?? null
+    };
   }
 
   return {
@@ -405,7 +474,7 @@ export = (app: SignalKApp) => {
     schema,
     uiSchema,
 
-    // Signal K wartet nicht auf start(); Fehler müssen hier behandelt werden.
+    // Signal K does not wait for start(), so enqueue() handles the errors.
     start(options: PluginOptions = {}): void {
       enabled = true;
       abort = new AbortController();
@@ -416,15 +485,52 @@ export = (app: SignalKApp) => {
 
     async stop({ reason }: { reason?: string } = {}): Promise<void> {
       abort.abort();
+      running = null;
       const manager = globalThis.__signalk_containerManager;
       manager?.updates.unregister(PLUGIN_ID);
 
-      // Beim Speichern der Einstellungen folgt sofort start(); ensureRunning
-      // erneuert den Container dann selbst, falls es nötig ist.
+      // Saving the settings calls start() right after this; ensureRunning then
+      // replaces the container itself if necessary.
       if (reason === 'restart') return;
 
       enabled = false;
+      status = { text: 'Stopped', failed: false };
       await manager?.stop(CONTAINER_NAME);
+    },
+
+    /** Routes for the configuration panel in public/remoteEntry.js. */
+    registerWithRouter(router: Router): void {
+      const answer =
+        (action: () => Promise<unknown>): Handler =>
+        (_req, res) => {
+          action().then(
+            body => res.json(body),
+            (error: unknown) => res.status(500).json({ message: String(error) })
+          );
+        };
+
+      router.get('/schema', answer(async () => schema));
+      router.get('/state', answer(snapshot));
+      router.get(
+        '/log',
+        answer(async () => ({
+          lines: (await running?.manager.getLogs(CONTAINER_NAME, { tail: 50 })) ?? []
+        }))
+      );
+      router.post('/update', (req, res) => {
+        // Requiring JSON keeps other websites from posting forms to this route.
+        if (!req.is('application/json')) {
+          res.status(415).json({ message: 'JSON required' });
+        } else if (!running) {
+          res.status(503).json({ message: 'AvNav is not running' });
+        } else {
+          const active = running;
+          answer(async () => {
+            await installUpdate(active);
+            return snapshot();
+          })(req, res);
+        }
+      });
     }
   };
 };

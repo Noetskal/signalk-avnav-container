@@ -1,10 +1,11 @@
 {
   "name": "signalk-avnav-container",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "AvNav container integration for Signal K",
   "main": "dist/index.js",
   "keywords": [
     "signalk-node-server-plugin",
+    "signalk-plugin-configurator",
     "signalk-category-chart-plotters",
     "avnav",
     "container"
@@ -16,7 +17,8 @@
     ]
   },
   "files": [
-    "dist/"
+    "dist/",
+    "public/"
   ],
   "scripts": {
     "build": "tsc",

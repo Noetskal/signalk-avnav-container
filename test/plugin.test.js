@@ -11,7 +11,7 @@ async function setup(t, overrides = {}) {
   const calls = [];
   const waiters = [];
   const report = kind => message => {
-    if (message === 'Starting AvNav') return;
+    if (/^(Starting|Downloading)/.test(message)) return;
     waiters.shift()?.({ kind, message });
   };
   const app = {
@@ -30,6 +30,9 @@ async function setup(t, overrides = {}) {
     },
     start: async () => void calls.push(['start']),
     stop: async () => void calls.push(['stop']),
+    imageExists: async () => true,
+    getState: async () => 'running',
+    getLogs: async () => ['line'],
     updates: {
       register: () => {},
       unregister: () => {},
@@ -51,7 +54,7 @@ async function setup(t, overrides = {}) {
   return { dir, calls, plugin, start, names: () => calls.map(([name]) => name) };
 }
 
-test('Bridge-Modus veröffentlicht die Ports', async t => {
+test('bridge mode publishes the ports', async t => {
   const { dir, calls, start } = await setup(t);
   const result = await start({ port: 8085, bindAll: true, mapOchartsPort: true });
   assert.deepEqual(result, {
@@ -66,7 +69,7 @@ test('Bridge-Modus veröffentlicht die Ports', async t => {
   });
 });
 
-test('Host-Modus ohne Ports, mit Geräten', async t => {
+test('host mode without ports, with devices', async t => {
   const { calls, start } = await setup(t);
   await start({ hostNetwork: true, passDev: true, imageTag: '20261112' });
   const config = calls[0][1];
@@ -76,13 +79,13 @@ test('Host-Modus ohne Ports, mit Geräten', async t => {
   assert.deepEqual(config.devices, ['/dev']);
 });
 
-test('Handler: AvNav wird nur bei Änderungen angehalten', async t => {
+test('handler: AvNav is only stopped when something changes', async t => {
   const { dir, calls, start, plugin, names } = await setup(t);
   const file = path.join(dir, 'avnav-data', 'avnav_server.xml');
   await fs.mkdir(path.dirname(file));
   await fs.writeFile(file, '<AVNServer><AVNSignalKHandler/></AVNServer>');
 
-  // localhost wäre im Bridge-Modus der AvNav-Container selbst.
+  // In bridge mode localhost would be the AvNav container itself.
   const options = { handler: { manage: true, host: 'localhost', port: 3000 } };
   process.env.PORT = '80';
   t.after(() => delete process.env.PORT);
@@ -96,7 +99,7 @@ test('Handler: AvNav wird nur bei Änderungen angehalten', async t => {
   assert.deepEqual(names(), ['ensureRunning']);
 });
 
-test('Deaktivieren während des Starts lässt keinen Container laufen', async t => {
+test('disabling during the start leaves no container running', async t => {
   let release;
   const { plugin, names, calls } = await setup(t, {
     ensureRunning: () =>
@@ -113,34 +116,34 @@ test('Deaktivieren während des Starts lässt keinen Container laufen', async t 
   assert.deepEqual(names(), ['ensureRunning', 'stop', 'stop']);
 });
 
-test('meldet Fehler im Plugin-Status', async t => {
+test('reports errors in the plugin status', async t => {
   const { start } = await setup(t, { getRuntime: () => null });
   const result = await start({});
   assert.equal(result.kind, 'error');
   assert.match(result.message, /Podman or Docker/);
 });
 
-test('meldet ein für den Host unerreichbares Datenverzeichnis', async t => {
+test('reports a data directory the host cannot reach', async t => {
   const { start } = await setup(t, {
     resolveHostPath: async () => ({ source: 'volume', subPath: 'x' })
   });
   assert.match((await start({})).message, /bind-mount/);
 });
 
-test('lässt nach jeder Prüfung des Container-Managers aktualisieren', async t => {
+test('updates after each check by the container manager', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const result = (lastSuccessfulCheckAt, updateAvailable = false) => ({
     lastSuccessfulCheckAt,
     updateAvailable
   });
-  let last = result('gespeichert', true);
+  let last = result('stored', true);
   let registered = 0;
   const { names, calls, start, plugin } = await setup(t, {
     updates: {
       register: () => registered++,
       unregister: () => registered--,
       getLastResult: () => last,
-      checkOne: async () => (last = result('aufgefrischt'))
+      checkOne: async () => (last = result('refreshed'))
     }
   });
   const minute = async () => {
@@ -154,7 +157,7 @@ test('lässt nach jeder Prüfung des Container-Managers aktualisieren', async t 
   await minute();
   assert.equal(calls.length, 1);
 
-  // Prüfung 1 ohne, Prüfung 2 mit gemeldetem Update: je genau ein Aufruf.
+  // Check 1 without, check 2 with a reported update: exactly one call each.
   last = result('1');
   await minute();
   await minute();
@@ -173,7 +176,7 @@ test('lässt nach jeder Prüfung des Container-Managers aktualisieren', async t 
   assert.equal(calls.length, 4);
 });
 
-test('ohne automatische Updates wird nicht geprüft', async t => {
+test('without automatic updates nothing is checked', async t => {
   let registered = false;
   const { start } = await setup(t, {
     updates: { register: () => (registered = true), unregister() {} }
@@ -181,4 +184,71 @@ test('ohne automatische Updates wird nicht geprüft', async t => {
   await start({ autoUpdate: false });
   await new Promise(setImmediate);
   assert.equal(registered, false);
+});
+
+function routes(plugin) {
+  const handlers = {};
+  plugin.registerWithRouter({
+    get: (path, handler) => (handlers[`GET ${path}`] = handler),
+    post: (path, handler) => (handlers[`POST ${path}`] = handler)
+  });
+  return (route, json = true) =>
+    new Promise(resolve => {
+      let code = 200;
+      const res = {
+        status: value => ((code = value), res),
+        json: body => resolve({ code, body })
+      };
+      handlers[route]({ is: () => json }, res);
+    });
+}
+
+test('panel state shows AvNav without passing on the password', async t => {
+  const answers = {
+    '/api/version': { version: '20261112' },
+    '/api/config/status': {
+      handler: [
+        {
+          configname: 'AVNSignalKHandler',
+          config: { password: 'secret' },
+          info: { items: [{ name: 'main', status: 'NMEA', info: 'connected', x: 1 }] }
+        }
+      ]
+    }
+  };
+  t.mock.method(globalThis, 'fetch', async url =>
+    Response.json(answers[new URL(url).pathname])
+  );
+  const { start, plugin } = await setup(t);
+  const request = routes(plugin);
+
+  assert.equal((await request('GET /state')).body.enabled, false);
+  await start({ port: 8085 });
+  assert.deepEqual((await request('GET /state')).body, {
+    enabled: true,
+    text: 'AvNav running on port 8085',
+    failed: false,
+    container: 'running',
+    port: 8085,
+    version: '20261112',
+    signalk: [{ name: 'main', status: 'NMEA', info: 'connected' }],
+    lastUpdateCheck: null
+  });
+  assert.deepEqual((await request('GET /log')).body, { lines: ['line'] });
+});
+
+test('update from the panel', async t => {
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('not reachable');
+  });
+  const { start, plugin, calls } = await setup(t);
+  const request = routes(plugin);
+
+  assert.equal((await request('POST /update')).code, 503);
+  await start({ autoUpdate: false });
+  assert.equal((await request('POST /update', false)).code, 415);
+  const { code, body } = await request('POST /update');
+  assert.equal(code, 200);
+  assert.equal(body.version, null);
+  assert.equal(calls[1][1].autoUpdateOnFloatingTag, true);
 });

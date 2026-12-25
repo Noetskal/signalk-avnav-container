@@ -38,21 +38,24 @@ With npm 12 or newer, add `--allow-git=all`. Then restart Signal K.
 ### First start
 
 Enable the plugin under *Server → Plugin Config → AvNav Daily Container*. The
-first start downloads about 300 MB. AvNav then runs on port 8080. To open it from
-other devices, enable *Bind to 0.0.0.0* or *Use host networking*.
+first start downloads about 300 MB. Then set *Reachable from* to *Whole network*
+to open AvNav from other devices, and press *Open AvNav*.
 
 ## Settings
 
+The panel shows the state of AvNav, its version and its connection to Signal K,
+and offers *Open AvNav*, *Update now* and *Show log*.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| AvNav web port | `8080` | host port, bridge mode only |
-| Expose OChartsNG port 8083 | off | needed for o-charts in bridge mode |
-| Bind to 0.0.0.0 | off | reachable from other devices, bridge mode only |
-| Use host networking | off | host mode; AvNav always uses 8080 and is reachable from other devices |
-| AvNav data directory | `avnav-data` | relative to `~/.signalk/plugin-config-data/signalk-avnav-container/`, or absolute |
-| Pass /dev to the container | off | for OchartsNG and external devices |
-| AvNav image tag | `latest` | or a fixed build such as `20261112` |
+| Reachable from | only this device | *Whole network* uses host networking with the fixed port 8080 (o-charts 8083); the other two choices use bridge networking |
+| AvNav web port | `8080` | not with *Whole network (recommended)* |
+| Open port 8083 | off | needed for o-charts, not with *Whole network (recommended)* |
+| Set up by this plugin | off | connect AvNav to Signal K, see below |
 | Update AvNav automatically | on | see below |
+| Access to devices (/dev) | off | for o-charts and devices connected to AvNav |
+| AvNav image tag | `latest` | or a fixed build such as `20261112` |
+| AvNav data directory | `avnav-data` | relative to `~/.signalk/plugin-config-data/signalk-avnav-container/`, or absolute |
 
 ### Automatic updates
 
@@ -63,19 +66,20 @@ moment while that happens, also under way. Data and settings are kept. Without
 internet, the installed version keeps running. If background update checks are
 disabled in signalk-container, there are no automatic updates.
 
-### Signal K handler
+### Connection to Signal K
 
-With *Manage Signal K handler* the plugin writes its settings to the
+With *Set up by this plugin* the plugin writes its settings to the
 `<AVNSignalKHandler>` entry of `avnav_server.xml`, overriding what was set in
 AvNav itself. AvNav is only restarted for this when something changes. The
 previous file is kept as `backups/avnav_server.xml.bak`.
 
 - Leave **Signal K host** empty for the Signal K server that runs this plugin. Its
   port is then detected as well.
-- **Send data** needs the username and password of a Signal K user with write
+- **Send waypoints and alarms** needs the username and password of a Signal K user with write
   permission, because AvNav cannot read Signal K's credentials from inside its
   container. The password is stored in plain text in the plugin configuration
-  and in `avnav_server.xml`.
+  and in `avnav_server.xml`, and AvNav's status API returns it to everyone who can
+  open AvNav. Use a separate Signal K user instead of your admin account.
 
 ### Data directory when Signal K runs in a container
 
@@ -90,7 +94,8 @@ npm install
 npm test
 ```
 
-`src/handler.ts` edits `avnav_server.xml`, `src/index.ts` controls the container.
+`src/handler.ts` edits `avnav_server.xml`, `src/index.ts` controls the container and
+`public/remoteEntry.js` is the configuration panel.
 
 ## License
 

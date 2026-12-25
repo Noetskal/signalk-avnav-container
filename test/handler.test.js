@@ -12,7 +12,7 @@ const {
 
 const wrap = handler => `<?xml version="1.0" ?><AVNServer>${handler}</AVNServer>`;
 
-test('setzt Werte und behält unbekannte Attribute', () => {
+test('sets values and keeps unknown attributes', () => {
   const xml = updateHandlerXml(
     wrap('<AVNSignalKHandler uuid="abc" port="1"/>'),
     { port: 3001, fetchAis: false }
@@ -23,7 +23,7 @@ test('setzt Werte und behält unbekannte Attribute', () => {
   assert.match(xml, / decodeData="True"/);
 });
 
-test('zweiter Lauf ändert nichts, auch bei anderer Schreibweise', () => {
+test('a second run changes nothing, whatever the notation', () => {
   const options = { password: `a'b"<&>$&`, notifyBlackList: "it's" };
   const xml = updateHandlerXml(wrap('<AVNSignalKHandler/>'), options);
   assert.equal(updateHandlerXml(xml, options), xml);
@@ -33,22 +33,22 @@ test('zweiter Lauf ändert nichts, auch bei anderer Schreibweise', () => {
   assert.equal(updateHandlerXml(other, options), other);
 });
 
-test('Passwort mit $-Zeichen bleibt unverfälscht', () => {
+test('a password with $ characters stays intact', () => {
   const xml = updateHandlerXml(wrap('<AVNSignalKHandler/>'), {
     password: "$'$`$1$$"
   });
   assert.ok(xml.includes(` password="$'$\`$1$$"`));
 });
 
-test('leeres Passwort und leerer Name bleiben erhalten', () => {
+test('an empty password or name keeps the existing one', () => {
   const xml = updateHandlerXml(
-    wrap('<AVNSignalKHandler name="boot" password="geheim"/>'),
+    wrap('<AVNSignalKHandler name="boot" password="secret"/>'),
     { name: '', password: '' }
   );
-  assert.match(xml, / name="boot" password="geheim"/);
+  assert.match(xml, / name="boot" password="secret"/);
 });
 
-test('erkennt Handler mit > im Wert und mit schließendem Tag', () => {
+test('finds a handler with > in a value and a closing tag', () => {
   const xml = updateHandlerXml(
     wrap('<AVNSignalKHandler name="a>b"></AVNSignalKHandler>'),
     {}
@@ -57,7 +57,7 @@ test('erkennt Handler mit > im Wert und mit schließendem Tag', () => {
   assert.match(xml, /"><\/AVNSignalKHandler>/);
 });
 
-test('ignoriert auskommentierte Handler', () => {
+test('ignores commented-out handlers', () => {
   const comment = '<!-- <AVNSignalKHandler port="1"/> -->';
   assert.equal(hasHandler(wrap(comment)), false);
   assert.ok(
@@ -65,7 +65,7 @@ test('ignoriert auskommentierte Handler', () => {
   );
 });
 
-test('lehnt fehlende, doppelte und ungültige Angaben ab', () => {
+test('rejects missing, duplicate and invalid input', () => {
   assert.throws(() => updateHandlerXml(wrap(''), {}), /found 0/);
   assert.throws(
     () => updateHandlerXml(wrap('<AVNSignalKHandler/><AVNSignalKHandler/>'), {}),
@@ -77,7 +77,7 @@ test('lehnt fehlende, doppelte und ungültige Angaben ab', () => {
   );
 });
 
-test('schreibt Datei und Sicherung', async t => {
+test('writes file and backup', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'avnav-'));
   t.after(() => fs.rm(dir, { recursive: true }));
   const file = path.join(dir, 'avnav_server.xml');

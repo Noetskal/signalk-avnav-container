@@ -18,9 +18,9 @@ export type HandlerOptions = Record<string, Value | null | undefined>;
 export const CONFIG_FILE = 'avnav_server.xml';
 
 /**
- * Alle verwalteten Attribute von <AVNSignalKHandler>.
+ * All managed attributes of <AVNSignalKHandler>.
  *
- * Einzige Quelle für Formular, Standardwerte und XML: Schlüssel = Attributname.
+ * Single source for form, defaults and XML; the key is the attribute name.
  */
 export const HANDLER_FIELDS: Record<string, Field> = {
   name: {
@@ -32,11 +32,10 @@ export const HANDLER_FIELDS: Record<string, Field> = {
   enabled: { type: 'boolean', title: 'Enabled', default: true },
   decodeData: {
     type: 'boolean',
-    title: 'Decode data',
-    description: 'Use Signal K data for navigation.',
+    title: 'Position and instruments',
     default: true
   },
-  fetchAis: { type: 'boolean', title: 'Fetch AIS', default: true },
+  fetchAis: { type: 'boolean', title: 'AIS targets', default: true },
   priority: {
     type: 'integer',
     title: 'Priority',
@@ -73,7 +72,7 @@ export const HANDLER_FIELDS: Record<string, Field> = {
     default: 1000,
     minimum: 1
   },
-  fetchCharts: { type: 'boolean', title: 'Fetch charts', default: true },
+  fetchCharts: { type: 'boolean', title: 'Charts', default: true },
   chartQueryPeriod: {
     type: 'integer',
     title: 'Chart query period (s)',
@@ -94,15 +93,17 @@ export const HANDLER_FIELDS: Record<string, Field> = {
   },
   sendData: {
     type: 'boolean',
-    title: 'Send data',
-    description: 'Send waypoints and notifications. Needs username and password.',
+    title: 'Send waypoints and alarms',
+    description: 'Needs a Signal K user with write permission.',
     default: true
   },
   userName: { type: 'string', title: 'Signal K username', default: 'admin' },
   password: {
     type: 'string',
     title: 'Signal K password',
-    description: 'Leave empty to preserve the existing password.',
+    description:
+      'Leave empty to preserve the existing password. AvNav shows it to ' +
+      'anyone who can open AvNav, so use a separate Signal K user.',
     default: ''
   },
   sendWp: { type: 'boolean', title: 'Send waypoints', default: true },
@@ -147,10 +148,10 @@ export const HANDLER_FIELDS: Record<string, Field> = {
   }
 };
 
-/** Leere Werte dieser Attribute lassen den Eintrag in der XML unverändert. */
+/** An empty value for these leaves the attribute in the XML as it is. */
 const KEEP_IF_EMPTY = new Set(['name', 'password']);
 
-// Kommentare werden mit erfasst, damit auskommentierte Handler nicht zählen.
+// Also matches comments, so that commented-out handlers do not count.
 const HANDLER_PATTERN =
   /<!--[\s\S]*?-->|<AVNSignalKHandler((?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/g;
 
@@ -177,7 +178,7 @@ function unescapeXml(value: string): string {
   );
 }
 
-/** Attributwerte im AvNav-Format, fehlende Einstellungen mit Standardwert. */
+/** Attribute values in AvNav's format, using defaults for missing settings. */
 function desiredAttributes(options: HandlerOptions): Map<string, string> {
   const attributes = new Map<string, string>();
 
@@ -209,8 +210,8 @@ export function hasHandler(xml: string): boolean {
 }
 
 /**
- * Setzt die Attribute des Signal-K-Handlers. Unbekannte Attribute bleiben
- * erhalten; ohne inhaltliche Änderung kommt der Text unverändert zurück.
+ * Sets the attributes of the Signal K handler. Unknown attributes are kept;
+ * if no value changes, the text is returned untouched.
  */
 export function updateHandlerXml(xml: string, options: HandlerOptions): string {
   const desired = desiredAttributes(options);
@@ -261,7 +262,7 @@ export function updateHandlerXml(xml: string, options: HandlerOptions): string {
   return updated;
 }
 
-/** Schreibt über eine temporäre Datei, damit nie eine halbe Datei stehen bleibt. */
+/** Writes through a temporary file, so a partial file is never left behind. */
 async function writeAtomic(
   file: string,
   content: string,
@@ -280,8 +281,8 @@ async function writeAtomic(
 }
 
 /**
- * Aktualisiert avnav_server.xml und legt den vorherigen Stand unter
- * backups/avnav_server.xml.bak ab. AvNav darf dabei nicht laufen.
+ * Updates avnav_server.xml and keeps the previous version as
+ * backups/avnav_server.xml.bak. AvNav must not be running.
  */
 export async function updateHandlerFile(
   dataDir: string,
@@ -295,7 +296,7 @@ export async function updateHandlerFile(
 
   const backupDir = path.join(dataDir, 'backups');
   await fs.mkdir(backupDir, { recursive: true });
-  // 0600: Die Datei kann das Signal-K-Passwort enthalten.
+  // 0600: the file may contain the Signal K password.
   await writeAtomic(path.join(backupDir, `${CONFIG_FILE}.bak`), original, 0o600);
 
   const { mode } = await fs.stat(file);
