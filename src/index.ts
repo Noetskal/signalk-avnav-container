@@ -1,42 +1,43 @@
-
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
-  DEFAULT_HANDLER_OPTIONS,
-  resolveHandlerOptions,
-  updateSignalKHandler,
-  type SignalKHandlerOptions
-} from './avnav-config';
+  CONFIG_FILE,
+  HANDLER_FIELDS,
+  hasHandler,
+  updateHandlerFile,
+  updateHandlerXml,
+  type HandlerOptions
+} from './handler';
 
 const PLUGIN_ID = 'signalk-avnav-container';
 const CONTAINER_NAME = 'avnav';
-
 const IMAGE = 'xfreex/avnav-daily';
-const IMAGE_TAG = 'latest';
-
+const DEFAULT_TAG = 'latest';
+const DEFAULT_PORT = 8080;
 const DEFAULT_DATA_DIR = 'avnav-data';
 
 interface PluginOptions {
   port?: number;
+  mapOchartsPort?: boolean;
   bindAll?: boolean;
   hostNetwork?: boolean;
-  mapOchartsPort?: boolean;
   dataDir?: string;
   passDev?: boolean;
-  handler?: Partial<SignalKHandlerOptions>;
+  imageTag?: string;
+  autoUpdate?: boolean;
+  handler?: HandlerOptions;
 }
 
+/** Der hier genutzte Teil der API von signalk-container. */
 interface ContainerManager {
   whenReady(): Promise<void>;
-  getRuntime(): unknown | null;
-
-  ensureRunning(
-    name: string,
-    config: Record<string, unknown>
-  ): Promise<void>;
-
+  getRuntime(): unknown;
+  resolveHostPath(
+    path: string
+  ): Promise<{ source: string; subPath: string } | null>;
+  ensureRunning(name: string, config: Record<string, unknown>): Promise<void>;
   start(name: string): Promise<void>;
   stop(name: string): Promise<void>;
 }
@@ -46,596 +47,302 @@ interface SignalKApp {
   error(message: string): void;
   setPluginStatus(message: string): void;
   setPluginError(message: string): void;
-
-  getDataDirPath?: () => string;
-  getDataDir?: () => string;
+  getDataDirPath(): string;
 }
 
 declare global {
-  var __signalk_containerManager:
-    | ContainerManager
-    | undefined;
+  var __signalk_containerManager: ContainerManager | undefined;
 }
 
-const sleep = (ms: number) =>
-  new Promise<void>(resolve => setTimeout(resolve, ms));
-
-/**
- * Ermittelt das Plugin-Datenverzeichnis.
- *
- * Ziel:
- * ~/.signalk/plugin-config-data/signalk-avnav-container
- *
- * Verhindert eine doppelte Verschachtelung.
- */
-function getPluginDataDirectory(app: SignalKApp): string {
-  const reported =
-    app.getDataDirPath?.() ??
-    app.getDataDir?.() ??
-    path.join(os.homedir(), '.signalk');
-
-  const directory = path.resolve(reported);
-
-  if (
-    path.basename(directory) === PLUGIN_ID &&
-    path.basename(path.dirname(directory)) ===
-      'plugin-config-data'
-  ) {
-    return directory;
-  }
-
-  if (
-    path.basename(directory) === 'plugin-config-data'
-  ) {
-    return path.join(directory, PLUGIN_ID);
-  }
-
-  return path.join(
-    directory,
-    'plugin-config-data',
-    PLUGIN_ID
-  );
-}
-
-/**
- * dataDir ist immer ein Verzeichnispfad.
- *
- * Relative Pfade:
- * <pluginDataDirectory>/<dataDir>
- *
- * Absolute Pfade:
- * unverändert
- */
-function resolveDataDirectory(
-  pluginDataDirectory: string,
-  configuredPath?: string
-): string {
-  const value =
-    configuredPath?.trim() || DEFAULT_DATA_DIR;
-
-  return path.resolve(
-    pluginDataDirectory,
-    value
-  );
-}
-
-async function prepareDataDirectory(
-  directory: string
-): Promise<void> {
-  await fs.mkdir(directory, {
-    recursive: true
-  });
-
-  await fs.mkdir(
-    path.join(directory, 'backups'),
-    {
-      recursive: true
-    }
-  );
-}
-
-/**
- * Wartet auf die von AvNav erzeugte XML-Konfiguration.
- */
-async function waitForConfig(
-  dataDirectory: string,
-  timeoutMs = 60000
-): Promise<void> {
-  const file = path.join(
-    dataDirectory,
-    'avnav_server.xml'
-  );
-
-  const deadline = Date.now() + timeoutMs;
-
-  while (Date.now() < deadline) {
-    try {
-      const content = await fs.readFile(
-        file,
-        'utf8'
-      );
-
-      if (content.includes('<AVNSignalKHandler')) {
-        return;
-      }
-    } catch (error: unknown) {
-      if (
-        (error as NodeJS.ErrnoException).code !== 'ENOENT'
-      ) {
-        throw error;
+const schema = {
+  type: 'object',
+  properties: {
+    port: {
+      type: 'integer',
+      title: 'AvNav web port',
+      description: 'Ignored in host mode, where AvNav always uses 8080.',
+      default: DEFAULT_PORT,
+      minimum: 1,
+      maximum: 65535
+    },
+    mapOchartsPort: {
+      type: 'boolean',
+      title: 'Expose OChartsNG port 8083',
+      description: 'Needed for o-charts in bridge mode. Ignored in host mode.',
+      default: false
+    },
+    bindAll: {
+      type: 'boolean',
+      title: 'Bind to 0.0.0.0',
+      description:
+        'Make AvNav reachable from other devices. ' +
+        'When disabled, only this machine can open it. Ignored in host mode.',
+      default: false
+    },
+    hostNetwork: {
+      type: 'boolean',
+      title: 'Use host networking',
+      description: 'Use host mode instead of bridge mode.',
+      default: false
+    },
+    dataDir: {
+      type: 'string',
+      title: 'AvNav data directory',
+      description:
+        'Host directory mounted to /var/lib/avnav. Relative paths are ' +
+        `resolved inside plugin-config-data/${PLUGIN_ID}/.`,
+      default: DEFAULT_DATA_DIR
+    },
+    passDev: {
+      type: 'boolean',
+      title: 'Pass /dev to the container',
+      description:
+        'Needed for the OchartsNG plugin in AvNav and for data from ' +
+        'external devices.',
+      default: false
+    },
+    imageTag: {
+      type: 'string',
+      title: 'AvNav image tag',
+      description: `Tag of ${IMAGE}: "latest" or a fixed build such as 20261112.`,
+      default: DEFAULT_TAG
+    },
+    autoUpdate: {
+      type: 'boolean',
+      title: 'Update AvNav on start',
+      description:
+        'Look for a newer "latest" image whenever the plugin starts. ' +
+        'When disabled, the downloaded image is kept.',
+      default: false
+    },
+    handler: {
+      type: 'object',
+      title: 'AvNav Signal K handler',
+      properties: {
+        manage: {
+          type: 'boolean',
+          title: 'Manage Signal K handler',
+          description:
+            'Master switch. When disabled, the plugin does not modify ' +
+            `${CONFIG_FILE}.`,
+          default: false
+        },
+        ...HANDLER_FIELDS
       }
     }
-
-    await sleep(1000);
   }
+};
 
-  throw new Error(
-    `AvNav configuration not ready: ${file}`
-  );
-}
+const uiSchema = {
+  handler: { password: { 'ui:widget': 'password' } }
+};
 
-/**
- * Wartet auf den signalk-container Manager.
- */
-async function getManager(): Promise<ContainerManager> {
-  const deadline = Date.now() + 30000;
+/** Wartet auf signalk-container; die Startreihenfolge ist nicht garantiert. */
+async function getManager(signal: AbortSignal): Promise<ContainerManager> {
+  const deadline = Date.now() + 30_000;
 
-  while (Date.now() < deadline) {
-    const manager =
-      globalThis.__signalk_containerManager;
-
-    if (manager) {
-      await manager.whenReady();
-
-      if (!manager.getRuntime()) {
-        throw new Error(
-          'Container runtime detection failed'
-        );
-      }
-
-      return manager;
+  while (!globalThis.__signalk_containerManager) {
+    if (Date.now() >= deadline) {
+      throw new Error('signalk-container is not installed or not enabled');
     }
-
-    await sleep(500);
+    await sleep(500, undefined, { signal });
   }
 
-  throw new Error(
-    'signalk-container manager not available'
-  );
+  const manager = globalThis.__signalk_containerManager;
+  await manager.whenReady();
+
+  if (!manager.getRuntime()) {
+    throw new Error('No container runtime found (Podman or Docker)');
+  }
+
+  return manager;
 }
 
 /**
- * Konfiguriert den AvNav-Container.
- *
- * dataDirectory wird immer als Bind-Mount eingebunden.
+ * Pfad des Datenverzeichnisses aus Sicht des Hosts. Weicht nur ab, wenn
+ * Signal K selbst in einem Container läuft.
  */
+async function getHostPath(
+  manager: ContainerManager,
+  dataDir: string
+): Promise<string> {
+  const resolved = await manager.resolveHostPath(dataDir);
+
+  if (!resolved || resolved.subPath) {
+    throw new Error(
+      `${dataDir} is not on a host directory mounted into the Signal K ` +
+        'container; bind-mount one and set it as AvNav data directory'
+    );
+  }
+
+  return resolved.source;
+}
+
 function containerConfig(
   options: PluginOptions,
-  dataDirectory: string
+  hostDataDir: string
 ): Record<string, unknown> {
-  const port = options.port ?? 8080;
-
-  if (
-    !Number.isInteger(port) ||
-    port < 1 ||
-    port > 65535
-  ) {
-    throw new Error('Invalid AvNav web port');
-  }
-
   const config: Record<string, unknown> = {
     image: IMAGE,
-    tag: IMAGE_TAG,
-    restart: 'unless-stopped',
-
-    volumes: {
-      '/var/lib/avnav': dataDirectory
-    }
+    tag: options.imageTag?.trim() || DEFAULT_TAG,
+    autoUpdateOnFloatingTag: options.autoUpdate ?? false,
+    volumes: { '/var/lib/avnav': hostDataDir }
   };
 
   if (options.hostNetwork) {
     config.networkMode = 'host';
   } else {
-    const address = options.bindAll
-      ? '0.0.0.0'
-      : '127.0.0.1';
-
-    const ports: Record<string, string> = {
-      '8080/tcp': `${address}:${port}`
-    };
-
-    if (options.mapOchartsPort) {
-      ports['8083/tcp'] = `${address}:8083`;
+    const port = options.port ?? DEFAULT_PORT;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('Invalid AvNav web port');
     }
 
-    config.ports = ports;
+    const address = options.bindAll ? '0.0.0.0' : '127.0.0.1';
+    config.ports = {
+      '8080/tcp': `${address}:${port}`,
+      ...(options.mapOchartsPort && { '8083/tcp': `${address}:8083` })
+    };
   }
 
   if (options.passDev) {
     config.devices = ['/dev'];
+    // AvNav läuft nicht als root und braucht die Gruppe für serielle Geräte.
+    config.groupAdd = ['dialout'];
   }
 
   return config;
 }
 
 /**
- * JSON-Schema-Helfer:
- * Standardwerte stammen ausschließlich aus
- * DEFAULT_HANDLER_OPTIONS.
+ * Im Bridge-Modus ist localhost der AvNav-Container selbst. Leer und localhost
+ * meinen deshalb dort den Host.
  */
-function handlerField(
-  key: keyof SignalKHandlerOptions,
-  schema: Record<string, unknown>
-): Record<string, unknown> {
+function resolveHandlerOptions(options: PluginOptions): HandlerOptions {
+  const host = String(options.handler?.host ?? '').trim();
+  const isLocal = ['', 'localhost', '127.0.0.1'].includes(host);
+
   return {
-    ...schema,
-    default: DEFAULT_HANDLER_OPTIONS[key]
+    ...options.handler,
+    host: !isLocal
+      ? host
+      : options.hostNetwork
+        ? host || 'localhost'
+        : 'host.containers.internal'
   };
 }
 
-module.exports = (app: SignalKApp) => {
-  let manager: ContainerManager | null = null;
-  let stopped = false;
+/** Wartet, bis AvNav beim ersten Start seine Konfiguration geschrieben hat. */
+async function waitForConfig(
+  dataDir: string,
+  signal: AbortSignal
+): Promise<string> {
+  const file = path.join(dataDir, CONFIG_FILE);
+  const deadline = Date.now() + 60_000;
+
+  while (Date.now() < deadline) {
+    try {
+      const xml = await fs.readFile(file, 'utf8');
+      if (hasHandler(xml)) return xml;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    await sleep(1000, undefined, { signal });
+  }
+
+  throw new Error(`No Signal K handler found in ${file}`);
+}
+
+export = (app: SignalKApp) => {
+  let enabled = false;
+  let abort = new AbortController();
+  let current: Promise<void> = Promise.resolve();
+
+  async function run(
+    options: PluginOptions,
+    signal: AbortSignal
+  ): Promise<void> {
+    signal.throwIfAborted();
+    app.setPluginStatus('Starting AvNav');
+
+    const manager = await getManager(signal);
+    const dataDir = path.resolve(
+      app.getDataDirPath(),
+      options.dataDir?.trim() || DEFAULT_DATA_DIR
+    );
+    await fs.mkdir(dataDir, { recursive: true });
+    const config = containerConfig(options, await getHostPath(manager, dataDir));
+    signal.throwIfAborted();
+
+    try {
+      await manager.ensureRunning(CONTAINER_NAME, config);
+      signal.throwIfAborted();
+
+      if (options.handler?.manage) {
+        const handler = resolveHandlerOptions(options);
+        const xml = await waitForConfig(dataDir, signal);
+
+        // AvNav nur anhalten, wenn sich wirklich etwas ändert.
+        if (updateHandlerXml(xml, handler) !== xml) {
+          await manager.stop(CONTAINER_NAME);
+          try {
+            await updateHandlerFile(dataDir, handler);
+          } finally {
+            await manager.start(CONTAINER_NAME);
+          }
+          app.debug('AvNav Signal K handler updated');
+        }
+      }
+    } finally {
+      // Während des Starts deaktiviert: Der Container darf nicht weiterlaufen.
+      if (!enabled) await manager.stop(CONTAINER_NAME);
+    }
+
+    signal.throwIfAborted();
+    app.setPluginStatus(
+      `AvNav running on port ${
+        options.hostNetwork ? DEFAULT_PORT : (options.port ?? DEFAULT_PORT)
+      }`
+    );
+  }
 
   return {
     id: PLUGIN_ID,
     name: 'AvNav Daily Container',
-
     description:
       'Runs AvNav Daily using signalk-container ' +
       'and optionally manages its Signal K handler.',
+    schema,
+    uiSchema,
 
-    schema() {
-      return {
-        type: 'object',
+    // Signal K wartet nicht auf start(); Fehler müssen hier behandelt werden.
+    start(options: PluginOptions = {}): void {
+      enabled = true;
+      abort = new AbortController();
+      const { signal } = abort;
 
-        properties: {
-          port: {
-            type: 'integer',
-            title: 'AvNav web port',
-            default: 8080,
-            minimum: 1,
-            maximum: 65535
-          },
-
-          mapOchartsPort: {
-            type: 'boolean',
-            title: 'Expose OChartsNG port 8083',
-            description:
-              'In bridge mode, maps host port 8083 ' +
-              'to container port 8083. ' +
-              'Ignored in host mode.',
-            default: false
-          },
-
-          bindAll: {
-            type: 'boolean',
-            title: 'Bind to 0.0.0.0',
-            description: 'publish AvNav to Network.',
-            default: false
-          },
-
-          hostNetwork: {
-            type: 'boolean',
-            title: 'Use host networking',
-            description: 'use host mode instead of bridge mode.',
-            default: false
-          },
-
-          dataDir: {
-            type: 'string',
-            title: 'AvNav data directory',
-            description:
-              'Host directory mounted to /var/lib/avnav. ' +
-              'Relative paths are resolved inside ' +
-              'plugin-config-data/signalk-avnav-container/. ' +
-              'Backups are stored inside this directory.',
-            default: DEFAULT_DATA_DIR
-          },
-
-          passDev: {
-            type: 'boolean',
-            title: 'Pass /dev to /dev',
-            description: 'needed for OchartsNG Plugin in AvNav and for data from external devices.',
-            default: false
-          },
-
-          handler: {
-            type: 'object',
-            title: 'AvNav Signal K handler',
-
-            // Vollständiger Default für das Formular.
-            default: {
-              ...DEFAULT_HANDLER_OPTIONS
-            },
-
-            properties: {
-              manage: handlerField('manage', {
-                type: 'boolean',
-                title: 'Manage Signal K handler',
-                description:
-                  'Master switch. When disabled, the plugin ' +
-                  'does not modify avnav_server.xml.'
-              }),
-
-              name: handlerField('name', {
-                type: 'string',
-                title: 'Handler name'
-              }),
-
-              enabled: handlerField('enabled', {
-                type: 'boolean',
-                title: 'Enabled'
-              }),
-
-              decodeData: handlerField('decodeData', {
-                type: 'boolean',
-                title: 'Decode data'
-              }),
-
-              fetchAis: handlerField('fetchAis', {
-                type: 'boolean',
-                title: 'Fetch AIS'
-              }),
-
-              priority: handlerField('priority', {
-                type: 'integer',
-                title: 'Priority'
-              }),
-
-              port: handlerField('port', {
-                type: 'integer',
-                title: 'Signal K port',
-                minimum: 1,
-                maximum: 65535
-              }),
-
-              host: handlerField('host', {
-                type: 'string',
-                title: 'Signal K host',
-                description:
-                  'Bridge mode: host.containers.internal\n' +
-                  'Host mode: localhost'
-              }),
-
-              aisQueryPeriod: handlerField(
-                'aisQueryPeriod',
-                {
-                  type: 'integer',
-                  title: 'AIS query period'
-                }
-              ),
-
-              period: handlerField('period', {
-                type: 'integer',
-                title: 'Update period'
-              }),
-
-              fetchCharts: handlerField(
-                'fetchCharts',
-                {
-                  type: 'boolean',
-                  title: 'Fetch charts'
-                }
-              ),
-
-              chartQueryPeriod: handlerField(
-                'chartQueryPeriod',
-                {
-                  type: 'integer',
-                  title: 'Chart query period'
-                }
-              ),
-
-              chartProxyMode: handlerField(
-                'chartProxyMode',
-                {
-                  type: 'string',
-                  title: 'Chart proxy mode',
-                  enum: [
-                    'never',
-                    'always',
-                    'sameHost'
-                  ]
-                }
-              ),
-
-              ignoreTimestamp: handlerField(
-                'ignoreTimestamp',
-                {
-                  type: 'boolean',
-                  title: 'Ignore timestamps'
-                }
-              ),
-
-              sendData: handlerField('sendData', {
-                type: 'boolean',
-                title: 'Send data'
-              }),
-
-              userName: handlerField('userName', {
-                type: 'string',
-                title: 'Signal K username'
-              }),
-
-              password: handlerField('password', {
-                type: 'string',
-                title: 'Signal K password',
-                description:
-                  'Leave empty to preserve the existing password.'
-              }),
-
-              sendWp: handlerField('sendWp', {
-                type: 'boolean',
-                title: 'Send waypoints'
-              }),
-
-              legPaths: handlerField('legPaths', {
-                type: 'string',
-                title: 'Leg paths',
-                enum: [
-                  'v1',
-                  'v2',
-                  'both'
-                ]
-              }),
-
-              sendNotifications: handlerField(
-                'sendNotifications',
-                {
-                  type: 'boolean',
-                  title: 'Send notifications'
-                }
-              ),
-
-              receiveNotifications: handlerField(
-                'receiveNotifications',
-                {
-                  type: 'boolean',
-                  title: 'Receive notifications'
-                }
-              ),
-
-              notifyWhiteList: handlerField(
-                'notifyWhiteList',
-                {
-                  type: 'string',
-                  title: 'Notification whitelist'
-                }
-              ),
-
-              notifyBlackList: handlerField(
-                'notifyBlackList',
-                {
-                  type: 'string',
-                  title: 'Notification blacklist'
-                }
-              ),
-
-              notifyIgnoreMsg: handlerField(
-                'notifyIgnoreMsg',
-                {
-                  type: 'boolean',
-                  title: 'Ignore notification messages'
-                }
-              ),
-
-              websocketRetry: handlerField(
-                'websocketRetry',
-                {
-                  type: 'integer',
-                  title: 'WebSocket retry'
-                }
-              )
-            }
+      // Erst nach einem noch laufenden Start, damit sich beide nicht stören.
+      current = current
+        .then(() => run(options, signal))
+        .catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          if (signal.aborted) {
+            app.debug(`Start cancelled: ${message}`);
+            return;
           }
-        }
-      };
+          app.error(message);
+          app.setPluginError(message);
+        });
     },
 
-    async start(options: PluginOptions = {}) {
-      stopped = false;
+    async stop({ reason }: { reason?: string } = {}): Promise<void> {
+      abort.abort();
 
-      try {
-        manager = await getManager();
+      // Beim Speichern der Einstellungen folgt sofort start(); ensureRunning
+      // erneuert den Container dann selbst, falls es nötig ist.
+      if (reason === 'restart') return;
 
-        if (stopped) {
-          return;
-        }
-
-        const pluginDataDirectory =
-          getPluginDataDirectory(app);
-
-        const dataDirectory =
-          resolveDataDirectory(
-            pluginDataDirectory,
-            options.dataDir
-          );
-
-        await prepareDataDirectory(dataDirectory);
-
-        app.debug(
-          `AvNav data directory: ${dataDirectory}`
-        );
-
-        const config = containerConfig(
-          options,
-          dataDirectory
-        );
-
-        await manager.ensureRunning(
-          CONTAINER_NAME,
-          config
-        );
-
-        if (stopped) {
-          return;
-        }
-
-        const handlerOptions =
-          resolveHandlerOptions(options.handler);
-
-        // Master-Switch standardmäßig deaktiviert.
-        if (!handlerOptions.manage) {
-          app.setPluginStatus(
-            'AvNav Daily running; handler management disabled'
-          );
-          return;
-        }
-
-        await waitForConfig(dataDirectory);
-
-        if (stopped) {
-          return;
-        }
-
-        // AvNav stoppen, bevor die XML bearbeitet wird.
-        await manager.stop(CONTAINER_NAME);
-
-        try {
-          const result =
-            await updateSignalKHandler(
-              dataDirectory,
-              handlerOptions
-            );
-
-          app.debug(
-            result.changed
-              ? `AvNav handler updated; backup: ${result.backup}`
-              : 'AvNav handler unchanged'
-          );
-        } finally {
-          if (!stopped) {
-            await manager.start(CONTAINER_NAME);
-          }
-        }
-
-        if (!stopped) {
-          app.setPluginStatus(
-            'AvNav Daily running; Signal K handler managed'
-          );
-        }
-      } catch (error: unknown) {
-        const message =
-          error instanceof Error
-            ? error.message
-            : String(error);
-
-        app.error(message);
-        app.setPluginError(message);
-      }
-    },
-
-    async stop() {
-      stopped = true;
-
-      if (manager) {
-        await manager.stop(CONTAINER_NAME);
-      }
-
-      manager = null;
+      enabled = false;
+      await globalThis.__signalk_containerManager?.stop(CONTAINER_NAME);
     }
   };
 };
-
-export {};

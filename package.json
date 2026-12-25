@@ -1,9 +1,8 @@
 {
   "name": "signalk-avnav-container",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "AvNav container integration for Signal K",
   "main": "dist/index.js",
-  "types": "dist/index.d.ts",
   "keywords": [
     "signalk-node-server-plugin",
     "signalk-category-chart-plotters",
@@ -12,12 +11,17 @@
   ],
   "signalk": {
     "displayName": "AvNav",
-    "requires": ["signalk-container"]
+    "requires": [
+      "signalk-container"
+    ]
   },
-  "files": ["dist/"],
+  "files": [
+    "dist/"
+  ],
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit"
+    "prepare": "npm run build",
+    "test": "npm run build && node --test"
   },
   "engines": {
     "node": ">=22"
@@ -25,6 +29,10 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.9.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Noetskal/signalk-avnav-container.git"
   },
   "license": "MIT"
 }
