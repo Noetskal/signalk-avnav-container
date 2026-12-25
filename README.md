@@ -33,7 +33,17 @@ AvNav Daily Container* aktivieren. AvNav läuft dann auf
 | AvNav data directory | `avnav-data` | relativ zu `~/.signalk/plugin-config-data/signalk-avnav-container/` oder absolut |
 | Pass /dev to the container | aus | für OchartsNG und externe Geräte |
 | AvNav image tag | `latest` | oder ein fester Stand, z. B. `20261112` |
-| Update AvNav on start | aus | bei `latest` beim Start nach einem neuen Image suchen |
+| Update AvNav automatically | an | neue Images automatisch installieren, siehe unten |
+
+### Automatische Updates
+
+signalk-container prüft kurz nach dem Start und danach in seinem eigenen
+Intervall (Einstellung dort, Standard 24 Stunden), ob es zum gewählten Tag ein
+neues Image gibt, und lädt es herunter. Das Plugin tauscht den Container dann
+aus; AvNav ist dabei kurz nicht erreichbar, auch unterwegs. Daten und
+Einstellungen bleiben erhalten. Ohne Internet läuft der vorhandene Stand weiter.
+Sind in signalk-container die Hintergrundprüfungen abgeschaltet, gibt es keine
+automatischen Updates.
 
 ### Signal-K-Handler
 

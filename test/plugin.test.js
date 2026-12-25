@@ -30,6 +30,11 @@ async function setup(t, overrides = {}) {
     },
     start: async () => void calls.push(['start']),
     stop: async () => void calls.push(['stop']),
+    updates: {
+      register: () => {},
+      unregister: () => {},
+      getLastResult: () => null
+    },
     ...overrides
   };
   const plugin = createPlugin(app);
@@ -56,7 +61,6 @@ test('Bridge-Modus veröffentlicht die Ports', async t => {
   assert.deepEqual(calls[0][1], {
     image: 'xfreex/avnav-daily',
     tag: 'latest',
-    autoUpdateOnFloatingTag: false,
     volumes: { '/var/lib/avnav': path.join(dir, 'avnav-data') },
     ports: { '8080/tcp': '0.0.0.0:8085', '8083/tcp': '0.0.0.0:8083' }
   });
@@ -119,4 +123,60 @@ test('meldet ein für den Host unerreichbares Datenverzeichnis', async t => {
     resolveHostPath: async () => ({ source: 'volume', subPath: 'x' })
   });
   assert.match((await start({})).message, /bind-mount/);
+});
+
+test('lässt nach jeder Prüfung des Container-Managers aktualisieren', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const result = (lastSuccessfulCheckAt, updateAvailable = false) => ({
+    lastSuccessfulCheckAt,
+    updateAvailable
+  });
+  let last = result('gespeichert', true);
+  let registered = 0;
+  const { names, calls, start, plugin } = await setup(t, {
+    updates: {
+      register: () => registered++,
+      unregister: () => registered--,
+      getLastResult: () => last,
+      checkOne: async () => (last = result('aufgefrischt'))
+    }
+  });
+  const minute = async () => {
+    t.mock.timers.tick(60_000);
+    for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+  };
+
+  await start({});
+  await new Promise(setImmediate);
+  assert.equal(registered, 1);
+  await minute();
+  assert.equal(calls.length, 1);
+
+  // Prüfung 1 ohne, Prüfung 2 mit gemeldetem Update: je genau ein Aufruf.
+  last = result('1');
+  await minute();
+  await minute();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1][1], { ...calls[0][1], autoUpdateOnFloatingTag: true });
+  last = result('2', true);
+  await minute();
+  await minute();
+  assert.deepEqual(names(), Array(3).fill('ensureRunning'));
+
+  await plugin.stop({ reason: 'disable' });
+  assert.equal(registered, 0);
+  last = result('3', true);
+  await minute();
+  assert.equal(names().at(-1), 'stop');
+  assert.equal(calls.length, 4);
+});
+
+test('ohne automatische Updates wird nicht geprüft', async t => {
+  let registered = false;
+  const { start } = await setup(t, {
+    updates: { register: () => (registered = true), unregister() {} }
+  });
+  await start({ autoUpdate: false });
+  await new Promise(setImmediate);
+  assert.equal(registered, false);
 });

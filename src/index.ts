@@ -17,6 +17,7 @@ const IMAGE = 'xfreex/avnav-daily';
 const DEFAULT_TAG = 'latest';
 const DEFAULT_PORT = 8080;
 const DEFAULT_DATA_DIR = 'avnav-data';
+const UPDATE_POLL_MS = 60_000;
 
 interface PluginOptions {
   port?: number;
@@ -30,6 +31,11 @@ interface PluginOptions {
   handler?: HandlerOptions;
 }
 
+interface UpdateCheckResult {
+  updateAvailable: boolean;
+  lastSuccessfulCheckAt: string | null;
+}
+
 /** Der hier genutzte Teil der API von signalk-container. */
 interface ContainerManager {
   whenReady(): Promise<void>;
@@ -40,6 +46,12 @@ interface ContainerManager {
   ensureRunning(name: string, config: Record<string, unknown>): Promise<void>;
   start(name: string): Promise<void>;
   stop(name: string): Promise<void>;
+  updates: {
+    register(registration: Record<string, unknown>): void;
+    unregister(pluginId: string): void;
+    getLastResult(pluginId: string): UpdateCheckResult | null;
+    checkOne(pluginId: string): Promise<UpdateCheckResult>;
+  };
 }
 
 interface SignalKApp {
@@ -109,11 +121,12 @@ const schema = {
     },
     autoUpdate: {
       type: 'boolean',
-      title: 'Update AvNav on start',
+      title: 'Update AvNav automatically',
       description:
-        'Look for a newer "latest" image whenever the plugin starts. ' +
+        'signalk-container looks for a newer image at its update check ' +
+        'interval; AvNav restarts briefly when one is installed. ' +
         'When disabled, the downloaded image is kept.',
-      default: false
+      default: true
     },
     handler: {
       type: 'object',
@@ -185,7 +198,6 @@ function containerConfig(
   const config: Record<string, unknown> = {
     image: IMAGE,
     tag: options.imageTag?.trim() || DEFAULT_TAG,
-    autoUpdateOnFloatingTag: options.autoUpdate ?? false,
     volumes: { '/var/lib/avnav': hostDataDir }
   };
 
@@ -257,6 +269,74 @@ export = (app: SignalKApp) => {
   let abort = new AbortController();
   let current: Promise<void> = Promise.resolve();
 
+  /** Nach allem, was noch läuft, damit sich Start und Update nicht stören. */
+  function enqueue(signal: AbortSignal, job: () => Promise<void>): Promise<void> {
+    current = current.then(job).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (signal.aborted) {
+        app.debug(`Cancelled: ${message}`);
+        return;
+      }
+      app.error(message);
+      app.setPluginError(message);
+    });
+    return current;
+  }
+
+  /**
+   * signalk-container prüft regelmäßig auf ein neues Image, tauscht den
+   * Container aber nicht selbst aus. Nach jeder Prüfung übernimmt das
+   * ensureRunning, das nur bei einem anderen Image etwas tut.
+   *
+   * Auf updateAvailable ist kein Verlass: signalk-container (1.38.4) sucht den
+   * Container dafür ohne sein Präfix "sk-" und meldet immer "up-to-date".
+   */
+  async function followUpdates(
+    manager: ContainerManager,
+    config: Record<string, unknown>,
+    signal: AbortSignal
+  ): Promise<void> {
+    manager.updates.register({
+      pluginId: PLUGIN_ID,
+      containerName: CONTAINER_NAME,
+      image: IMAGE,
+      currentTag: () => config.tag,
+      // Tags ohne Versionsnummer vergleicht signalk-container per Image-ID.
+      versionSource: { fetch: async () => ({ kind: 'digest', remoteDigest: '' }) }
+    });
+
+    const lastCheck = () => manager.updates.getLastResult(PLUGIN_ID);
+    // Ein gespeichertes Ergebnis von früher löst nichts aus.
+    let handled = lastCheck()?.lastSuccessfulCheckAt;
+
+    for (;;) {
+      await sleep(UPDATE_POLL_MS, undefined, { signal, ref: false });
+
+      const checked = lastCheck()?.lastSuccessfulCheckAt;
+      if (!checked || checked === handled) continue;
+      handled = checked;
+
+      await enqueue(signal, async () => {
+        signal.throwIfAborted();
+        try {
+          await manager.ensureRunning(CONTAINER_NAME, {
+            ...config,
+            autoUpdateOnFloatingTag: true
+          });
+        } finally {
+          if (!enabled) await manager.stop(CONTAINER_NAME);
+        }
+        signal.throwIfAborted();
+
+        // Anzeige in signalk-container nach dem Austausch auffrischen.
+        if (lastCheck()?.updateAvailable) {
+          const result = await manager.updates.checkOne(PLUGIN_ID);
+          handled = result.lastSuccessfulCheckAt;
+        }
+      });
+    }
+  }
+
   async function run(
     options: PluginOptions,
     signal: AbortSignal
@@ -303,6 +383,12 @@ export = (app: SignalKApp) => {
         options.hostNetwork ? DEFAULT_PORT : (options.port ?? DEFAULT_PORT)
       }`
     );
+
+    if (options.autoUpdate ?? true) {
+      followUpdates(manager, config, signal).catch((error: unknown) => {
+        if (!signal.aborted) app.error(`Automatic update stopped: ${error}`);
+      });
+    }
   }
 
   return {
@@ -320,29 +406,20 @@ export = (app: SignalKApp) => {
       abort = new AbortController();
       const { signal } = abort;
 
-      // Erst nach einem noch laufenden Start, damit sich beide nicht stören.
-      current = current
-        .then(() => run(options, signal))
-        .catch((error: unknown) => {
-          const message = error instanceof Error ? error.message : String(error);
-          if (signal.aborted) {
-            app.debug(`Start cancelled: ${message}`);
-            return;
-          }
-          app.error(message);
-          app.setPluginError(message);
-        });
+      void enqueue(signal, () => run(options, signal));
     },
 
     async stop({ reason }: { reason?: string } = {}): Promise<void> {
       abort.abort();
+      const manager = globalThis.__signalk_containerManager;
+      manager?.updates.unregister(PLUGIN_ID);
 
       // Beim Speichern der Einstellungen folgt sofort start(); ensureRunning
       // erneuert den Container dann selbst, falls es nötig ist.
       if (reason === 'restart') return;
 
       enabled = false;
-      await globalThis.__signalk_containerManager?.stop(CONTAINER_NAME);
+      await manager?.stop(CONTAINER_NAME);
     }
   };
 };
