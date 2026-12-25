@@ -83,10 +83,12 @@ test('Handler: AvNav wird nur bei Änderungen angehalten', async t => {
   await fs.writeFile(file, '<AVNServer><AVNSignalKHandler/></AVNServer>');
 
   // localhost wäre im Bridge-Modus der AvNav-Container selbst.
-  const options = { handler: { manage: true, host: 'localhost' } };
+  const options = { handler: { manage: true, host: 'localhost', port: 3000 } };
+  process.env.PORT = '80';
+  t.after(() => delete process.env.PORT);
   await start(options);
   assert.deepEqual(names(), ['ensureRunning', 'stop', 'start']);
-  assert.match(await fs.readFile(file, 'utf8'), /host="host.containers.internal"/);
+  assert.match(await fs.readFile(file, 'utf8'), /port="80" host="host.containers.internal"/);
 
   calls.length = 0;
   await plugin.stop({ reason: 'restart' });

@@ -60,6 +60,7 @@ interface SignalKApp {
   setPluginStatus(message: string): void;
   setPluginError(message: string): void;
   getDataDirPath(): string;
+  config?: { settings?: { port?: number } };
 }
 
 declare global {
@@ -226,20 +227,24 @@ function containerConfig(
 }
 
 /**
- * Im Bridge-Modus ist localhost der AvNav-Container selbst. Leer und localhost
- * meinen deshalb dort den Host.
+ * An empty or local host means this Signal K server. Its port is known, and in
+ * bridge mode localhost would be the AvNav container itself.
  */
-function resolveHandlerOptions(options: PluginOptions): HandlerOptions {
+function resolveHandlerOptions(
+  app: SignalKApp,
+  options: PluginOptions
+): HandlerOptions {
   const host = String(options.handler?.host ?? '').trim();
-  const isLocal = ['', 'localhost', '127.0.0.1'].includes(host);
+  if (!['', 'localhost', '127.0.0.1'].includes(host)) {
+    return { ...options.handler, host };
+  }
 
   return {
     ...options.handler,
-    host: !isLocal
-      ? host
-      : options.hostNetwork
-        ? host || 'localhost'
-        : 'host.containers.internal'
+    host: options.hostNetwork ? 'localhost' : 'host.containers.internal',
+    // Same order as signalk-server; the installer sets PORT=80.
+    port:
+      Number(process.env.PORT) || app.config?.settings?.port || 3000
   };
 }
 
@@ -358,7 +363,7 @@ export = (app: SignalKApp) => {
       signal.throwIfAborted();
 
       if (options.handler?.manage) {
-        const handler = resolveHandlerOptions(options);
+        const handler = resolveHandlerOptions(app, options);
         const xml = await waitForConfig(dataDir, signal);
 
         // AvNav nur anhalten, wenn sich wirklich etwas ändert.

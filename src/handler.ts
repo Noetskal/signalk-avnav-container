@@ -47,6 +47,7 @@ export const HANDLER_FIELDS: Record<string, Field> = {
   port: {
     type: 'integer',
     title: 'Signal K port',
+    description: 'Only used for a remote Signal K host.',
     default: 3000,
     minimum: 1,
     maximum: 65535

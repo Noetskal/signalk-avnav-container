@@ -1,79 +1,97 @@
 # signalk-avnav-container
 
-Signal-K-Plugin, das [AvNav](https://github.com/wellenvogel/avnav) als Container
-betreibt (Image [`xfreex/avnav-daily`](https://hub.docker.com/r/xfreex/avnav-daily))
-und auf Wunsch die Verbindung von AvNav zu Signal K einrichtet.
+Signal K plugin that runs [AvNav](https://github.com/wellenvogel/avnav) in a
+container (image [`xfreex/avnav-daily`](https://hub.docker.com/r/xfreex/avnav-daily)),
+keeps it up to date and optionally connects it to Signal K.
 
-## Voraussetzungen
+## Requirements
 
-- Node.js 22 oder neuer
-- das Plugin [signalk-container](https://github.com/dirkwa/signalk-container)
-  ab 1.24, installiert und aktiviert (bringt eigene Anforderungen an Node.js mit)
-- Podman oder Docker
+- the plugin [signalk-container](https://github.com/dirkwa/signalk-container)
+  1.24 or newer, installed and enabled
+- Podman or Docker
+- Node.js 22 or newer (current signalk-container releases need 24)
 
 ## Installation
 
+### Signal K in a container (signalk-universal-installer)
+
+Run on the host:
+
 ```bash
-cd ~/.signalk
-npm install github:Noetskal/signalk-avnav-container
+podman exec -w /home/node/.signalk signalk-server \
+  npm install --allow-git=all https://github.com/Noetskal/signalk-avnav-container.git
+podman restart signalk-server
 ```
 
-Danach Signal K neu starten und das Plugin unter *Server → Plugin Config →
-AvNav Daily Container* aktivieren. AvNav läuft dann auf
-`http://localhost:8080`; für andere Geräte *Bind to 0.0.0.0* einschalten.
+npm may warn that an install script was blocked. That is harmless, the plugin
+has already been built at that point. Run the same commands to update the plugin.
 
-## Einstellungen
+### Signal K directly on the host
 
-| Einstellung | Standard | Bedeutung |
+```bash
+cd ~/.signalk
+npm install https://github.com/Noetskal/signalk-avnav-container.git
+```
+
+With npm 12 or newer, add `--allow-git=all`. Then restart Signal K.
+
+### First start
+
+Enable the plugin under *Server → Plugin Config → AvNav Daily Container*. The
+first start downloads about 300 MB. AvNav then runs on port 8080. To open it from
+other devices, enable *Bind to 0.0.0.0* or *Use host networking*.
+
+## Settings
+
+| Setting | Default | Meaning |
 | --- | --- | --- |
-| AvNav web port | `8080` | Port auf dem Host (nur Bridge-Modus) |
-| Expose OChartsNG port 8083 | aus | nötig für o-charts im Bridge-Modus |
-| Bind to 0.0.0.0 | aus | AvNav im Netzwerk erreichbar machen |
-| Use host networking | aus | Host- statt Bridge-Modus, AvNav nutzt dann fest 8080 |
-| AvNav data directory | `avnav-data` | relativ zu `~/.signalk/plugin-config-data/signalk-avnav-container/` oder absolut |
-| Pass /dev to the container | aus | für OchartsNG und externe Geräte |
-| AvNav image tag | `latest` | oder ein fester Stand, z. B. `20261112` |
-| Update AvNav automatically | an | neue Images automatisch installieren, siehe unten |
+| AvNav web port | `8080` | host port, bridge mode only |
+| Expose OChartsNG port 8083 | off | needed for o-charts in bridge mode |
+| Bind to 0.0.0.0 | off | reachable from other devices, bridge mode only |
+| Use host networking | off | host mode; AvNav always uses 8080 and is reachable from other devices |
+| AvNav data directory | `avnav-data` | relative to `~/.signalk/plugin-config-data/signalk-avnav-container/`, or absolute |
+| Pass /dev to the container | off | for OchartsNG and external devices |
+| AvNav image tag | `latest` | or a fixed build such as `20261112` |
+| Update AvNav automatically | on | see below |
 
-### Automatische Updates
+### Automatic updates
 
-signalk-container prüft kurz nach dem Start und danach in seinem eigenen
-Intervall (Einstellung dort, Standard 24 Stunden), ob es zum gewählten Tag ein
-neues Image gibt, und lädt es herunter. Das Plugin tauscht den Container dann
-aus; AvNav ist dabei kurz nicht erreichbar, auch unterwegs. Daten und
-Einstellungen bleiben erhalten. Ohne Internet läuft der vorhandene Stand weiter.
-Sind in signalk-container die Hintergrundprüfungen abgeschaltet, gibt es keine
-automatischen Updates.
+signalk-container checks shortly after the start, and then at its own interval
+(set there, 24 hours by default), whether the chosen tag has a newer image, and
+downloads it. This plugin then replaces the container. AvNav is unavailable for a
+moment while that happens, also under way. Data and settings are kept. Without
+internet, the installed version keeps running. If background update checks are
+disabled in signalk-container, there are no automatic updates.
 
-### Signal-K-Handler
+### Signal K handler
 
-Mit *Manage Signal K handler* schreibt das Plugin die Einstellungen in den
-Eintrag `<AVNSignalKHandler>` der `avnav_server.xml`. Sie überschreiben dann, was
-in AvNav selbst eingestellt wurde. AvNav wird dafür nur neu gestartet, wenn sich
-etwas ändert. Der vorherige Stand liegt in `backups/avnav_server.xml.bak`.
+With *Manage Signal K handler* the plugin writes its settings to the
+`<AVNSignalKHandler>` entry of `avnav_server.xml`, overriding what was set in
+AvNav itself. AvNav is only restarted for this when something changes. The
+previous file is kept as `backups/avnav_server.xml.bak`.
 
-- **Host** leer lassen, wenn Signal K auf demselben Rechner läuft.
-- **Send data** braucht Benutzername und Passwort eines Signal-K-Benutzers mit
-  Schreibrechten, denn AvNav kann im Container nicht auf die Anmeldedaten von
-  Signal K zugreifen. Das Passwort steht im Klartext in der Plugin-Konfiguration
-  und in der `avnav_server.xml`.
+- Leave **Signal K host** empty for the Signal K server that runs this plugin. Its
+  port is then detected as well.
+- **Send data** needs the username and password of a Signal K user with write
+  permission, because AvNav cannot read Signal K's credentials from inside its
+  container. The password is stored in plain text in the plugin configuration
+  and in `avnav_server.xml`.
 
-### Signal K im Container
+### Data directory when Signal K runs in a container
 
-Das Datenverzeichnis muss auf einem Host-Verzeichnis liegen, das in den
-Signal-K-Container eingebunden ist (Bind-Mount). Benannte Volumes, die ein
-übergeordnetes Verzeichnis abdecken, funktionieren nicht.
+The data directory must be on a host directory that is bind-mounted into the
+Signal K container. The `~/.signalk` mount of signalk-universal-installer is fine.
+Named volumes covering a parent directory do not work.
 
-## Entwicklung
+## Development
 
 ```bash
 npm install
 npm test
 ```
 
-`src/handler.ts` bearbeitet die `avnav_server.xml`, `src/index.ts` steuert den
-Container.
+`src/handler.ts` edits `avnav_server.xml`, `src/index.ts` controls the container.
 
-## Lizenz
+## License
 
 MIT
