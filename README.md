@@ -54,7 +54,7 @@ and offers *Open AvNav*, *Update now* and *Show log*.
 | Open port 8083 | off | needed for o-charts, not with *Whole network (recommended)* |
 | Set up by this plugin | off | connect AvNav to Signal K, see below |
 | Update AvNav automatically | on | see below |
-| Access to devices (/dev) | off | for o-charts and devices connected to AvNav |
+| Access to devices (/dev) | off | for o-charts, see below, and devices connected to AvNav |
 | AvNav image tag | `latest` | or a fixed build such as `20261112` |
 | AvNav data directory | `avnav-data` | relative to `~/.signalk/plugin-config-data/signalk-avnav-container/`, or absolute |
 
@@ -90,6 +90,21 @@ previous file is kept as `backups/avnav_server.xml.bak`.
   container. The password is stored in plain text in the plugin configuration
   and in `avnav_server.xml`, and AvNav's status API returns it to everyone who can
   open AvNav. Use a separate Signal K user instead of your admin account.
+
+### o-charts and the USB dongle
+
+1. Turn on *Access to devices (/dev)*. AvNav's o-charts plugin crashes again and
+   again if it cannot see any USB devices, even without a dongle.
+2. Without *Whole network (recommended)*, also turn on *Open port 8083*.
+3. For a USB dongle, allow access to it on the host (not in a container):
+
+   ```sh
+   echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="1547", ATTR{idProduct}=="1000", MODE="0666"' | sudo tee /etc/udev/rules.d/98-sglock.rules
+   sudo udevadm control --reload-rules
+   ```
+
+   Then unplug the dongle and plug it in again. Without this rule only root may
+   use the dongle, and o-charts reports that none is present.
 
 ### Data directory when Signal K runs in a container
 

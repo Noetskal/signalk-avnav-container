@@ -18,6 +18,7 @@ const IMAGE = 'xfreex/avnav-daily';
 const DEFAULT_TAG = 'latest';
 const DEFAULT_PORT = 8080;
 const DEFAULT_DATA_DIR = 'avnav-data';
+const USB_DIR = '/dev/bus/usb';
 const UPDATE_POLL_MS = 60_000;
 // Longer than the 10 s the runtime gives a container to stop.
 const STOP_GRACE_MS = 20_000;
@@ -141,7 +142,9 @@ const schema = {
     passDev: {
       type: 'boolean',
       title: 'Access to devices (/dev)',
-      description: 'Needed for o-charts and devices connected to AvNav.',
+      description:
+        'Needed for o-charts and devices connected to AvNav. An o-charts USB ' +
+        'dongle also needs a udev rule on the host, see the README.',
       default: false
     },
     imageTag: {
@@ -220,10 +223,20 @@ async function getHostPath(
   return resolved.source;
 }
 
-function containerConfig(
+/**
+ * Devices for AvNav. Rootful runtimes only allow the device classes found
+ * directly in a listed directory. USB devices such as the o-charts dongle are
+ * further down, so one bus is listed as well; it opens the class for all.
+ */
+async function devices(): Promise<string[]> {
+  const buses = await fs.readdir(USB_DIR).catch(() => []);
+  return ['/dev', ...buses.sort().slice(0, 1).map(bus => `${USB_DIR}/${bus}`)];
+}
+
+async function containerConfig(
   options: PluginOptions,
   hostDataDir: string
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const config: Record<string, unknown> = {
     image: IMAGE,
     tag: options.imageTag?.trim() || DEFAULT_TAG,
@@ -246,7 +259,7 @@ function containerConfig(
   }
 
   if (options.passDev) {
-    config.devices = ['/dev'];
+    config.devices = await devices();
     // AvNav does not run as root and needs the group for serial devices.
     config.groupAdd = ['dialout'];
   }
@@ -423,7 +436,10 @@ export = (app: SignalKApp) => {
       options.dataDir?.trim() || DEFAULT_DATA_DIR
     );
     await fs.mkdir(dataDir, { recursive: true });
-    const config = containerConfig(options, await getHostPath(manager, dataDir));
+    const config = await containerConfig(
+      options,
+      await getHostPath(manager, dataDir)
+    );
     signal.throwIfAborted();
 
     try {

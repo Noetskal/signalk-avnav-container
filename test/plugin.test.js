@@ -76,7 +76,7 @@ test('host mode without ports, with devices', async t => {
   assert.equal(config.networkMode, 'host');
   assert.equal(config.ports, undefined);
   assert.equal(config.tag, '20261112');
-  assert.deepEqual(config.devices, ['/dev']);
+  assert.equal(config.devices[0], '/dev');
 });
 
 test('handler: AvNav is only stopped when something changes', async t => {
@@ -212,6 +212,12 @@ test('panel state shows AvNav without passing on the password', async t => {
           configname: 'AVNSignalKHandler',
           config: { password: 'secret' },
           info: { items: [{ name: 'main', status: 'NMEA', info: 'connected', x: 1 }] }
+        },
+        {
+          configname: 'AVNPluginHandler',
+          info: {
+            items: [{ name: 'system-ochartsng', info: 'provider restarted with pid 400' }]
+          }
         }
       ]
     }
@@ -232,6 +238,7 @@ test('panel state shows AvNav without passing on the password', async t => {
     port: 8085,
     version: '20261112',
     signalk: [{ name: 'main', status: 'NMEA', info: 'connected' }],
+    ochartsFailing: true,
     lastUpdateCheck: null
   });
   assert.deepEqual((await request('GET /log')).body, { lines: ['line'] });

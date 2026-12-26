@@ -11,6 +11,8 @@ export interface AvnavInfo {
   version: string | null;
   /** What AvNav reports about its connection to Signal K. */
   signalk: { name: string; status: string; info: string }[];
+  /** The o-charts provider crashes and AvNav starts it again and again. */
+  ochartsFailing: boolean;
 }
 
 async function get<T>(port: number, path: string): Promise<T> {
@@ -27,16 +29,23 @@ export async function queryAvnav(port: number): Promise<AvnavInfo> {
       get<{ version: string }>(port, '/api/version'),
       get<AvnavStatus>(port, '/api/config/status')
     ]);
-    const items =
-      handler?.find(entry => entry.configname === 'AVNSignalKHandler')?.info
-        ?.items ?? [];
+    const itemsOf = (name: string) =>
+      handler?.find(entry => entry.configname === name)?.info?.items ?? [];
+    const ocharts = itemsOf('AVNPluginHandler').find(
+      item => item.name === 'system-ochartsng'
+    );
 
     // Pick the fields: AvNav's answer also contains the Signal K password.
     return {
       version,
-      signalk: items.map(({ name, status, info }) => ({ name, status, info }))
+      signalk: itemsOf('AVNSignalKHandler').map(({ name, status, info }) => ({
+        name,
+        status,
+        info
+      })),
+      ochartsFailing: /^provider restarted/.test(ocharts?.info ?? '')
     };
   } catch {
-    return { version: null, signalk: [] };
+    return { version: null, signalk: [], ochartsFailing: false };
   }
 }

@@ -237,6 +237,11 @@
           'Signal K refuses to let AvNav read data. AvNav only uses its login for sending, so enable “Allow Readonly Access” in the ',
           h('a', { href: '/admin/#/security/settings' }, 'Signal K security settings'),
           '. Everyone on your network can then read Signal K data without logging in, but not change it.'),
+        // Without any visible USB device the o-charts provider crashes at every start.
+        state && state.ochartsFailing && h('div', { role: 'alert', style: { ...S.notice, ...S.warn } },
+          saved.passDev
+            ? 'The o-charts plugin of AvNav keeps crashing. It needs at least one USB device it can read in /dev/bus/usb.'
+            : 'The o-charts plugin of AvNav keeps crashing because it cannot see any USB devices. If you use o-charts, turn on “' + (schema ? schema.passDev.title : 'Access to devices') + '” under Container and save.'),
         state && state.container && h('div', { style: S.actions },
           reachable
             ? h('a', { href: `http://${window.location.hostname}:${state.port}/`, target: '_blank', rel: 'noopener', style: { ...S.button, ...S.primary } }, 'Open AvNav')
