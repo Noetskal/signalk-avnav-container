@@ -106,6 +106,8 @@ previous file is kept as `backups/avnav_server.xml.bak`.
    Then unplug the dongle and plug it in again. Without this rule only root may
    use the dongle, and o-charts reports that none is present.
 
+While the dongle is plugged in, the panel shows whether AvNav may use it.
+
 ### Data directory when Signal K runs in a container
 
 The data directory must be on a host directory that is bind-mounted into the

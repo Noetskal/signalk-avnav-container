@@ -33,6 +33,7 @@ async function setup(t, overrides = {}) {
     imageExists: async () => true,
     getState: async () => 'running',
     getLogs: async () => ['line'],
+    execInContainer: async () => ({ stdout: 'locked\n' }),
     updates: {
       register: () => {},
       unregister: () => {},
@@ -239,6 +240,7 @@ test('panel state shows AvNav without passing on the password', async t => {
     version: '20261112',
     signalk: [{ name: 'main', status: 'NMEA', info: 'connected' }],
     ochartsFailing: true,
+    dongle: 'locked',
     lastUpdateCheck: null
   });
   assert.deepEqual((await request('GET /log')).body, { lines: ['line'] });

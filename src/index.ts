@@ -3,6 +3,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { queryAvnav } from './avnav';
+import { dongleCommand, parseDongle, type DongleState } from './dongle';
 import {
   CONFIG_FILE,
   HANDLER_FIELDS,
@@ -19,6 +20,8 @@ const DEFAULT_TAG = 'latest';
 const DEFAULT_PORT = 8080;
 const DEFAULT_DATA_DIR = 'avnav-data';
 const USB_DIR = '/dev/bus/usb';
+// The panel asks every 3 s; each check starts a process in the container.
+const DONGLE_CHECK_MS = 10_000;
 const UPDATE_POLL_MS = 60_000;
 // Longer than the 10 s the runtime gives a container to stop.
 const STOP_GRACE_MS = 20_000;
@@ -52,6 +55,7 @@ interface ContainerManager {
   stop(name: string): Promise<void>;
   imageExists(image: string): Promise<boolean>;
   getState(name: string): Promise<string>;
+  execInContainer(name: string, command: string[]): Promise<{ stdout: string }>;
   getLogs(name: string, options: { tail: number }): Promise<string[]>;
   updates: {
     register(registration: Record<string, unknown>): void;
@@ -95,6 +99,7 @@ interface Running {
   port: number;
   localOnly: boolean;
   signal: AbortSignal;
+  dongle?: { checkedAt: number; state: Promise<DongleState> };
 }
 
 declare global {
@@ -490,13 +495,32 @@ export = (app: SignalKApp) => {
     }
   }
 
+  function queryDongle(active: Running): Promise<DongleState> {
+    if (
+      !active.dongle ||
+      Date.now() - active.dongle.checkedAt >= DONGLE_CHECK_MS
+    ) {
+      active.dongle = {
+        checkedAt: Date.now(),
+        state: active.manager
+          .execInContainer(CONTAINER_NAME, dongleCommand())
+          .then(
+            ({ stdout }) => parseDongle(stdout),
+            () => null
+          )
+      };
+    }
+    return active.dongle.state;
+  }
+
   async function snapshot(): Promise<Record<string, unknown>> {
     if (!running) return { enabled, ...status };
 
     const { manager, port } = running;
-    const [container, avnav] = await Promise.all([
+    const [container, avnav, dongle] = await Promise.all([
       manager.getState(CONTAINER_NAME),
-      queryAvnav(port)
+      queryAvnav(port),
+      queryDongle(running)
     ]);
 
     return {
@@ -505,6 +529,7 @@ export = (app: SignalKApp) => {
       container,
       port,
       ...avnav,
+      dongle,
       lastUpdateCheck:
         manager.updates.getLastResult(PLUGIN_ID)?.lastSuccessfulCheckAt ?? null
     };

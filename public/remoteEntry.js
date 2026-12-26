@@ -19,6 +19,18 @@
   // What AvNav reports about its Signal K connection, in the order shown.
   const REPORTS = { main: 'Data', authentication: 'Login', ais: 'AIS', charts: 'Charts' }
 
+  // An o-charts USB dongle as AvNav sees it.
+  const DONGLE = {
+    none: 'No dongle plugged in',
+    hidden: 'Plugged in, but AvNav has no access to devices',
+    locked: 'Plugged in, but not released on the host',
+    ready: 'Plugged in and released'
+  }
+  const UDEV_COMMANDS = [
+    `echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="1547", ATTR{idProduct}=="1000", MODE="0666"' | sudo tee /etc/udev/rules.d/98-sglock.rules`,
+    'sudo udevadm control --reload-rules'
+  ].join('\n')
+
   const GREEN = '#10b981'
   const RED = '#ef4444'
   const AMBER = '#f59e0b'
@@ -219,6 +231,8 @@
         .map(name => state && state.signalk && state.signalk.find(item => item.name === name))
         .filter(Boolean)
 
+      const dongle = up ? state.dongle : null
+
       return h('div', { style: S.card },
         h('div', { style: S.status },
           h('div', { style: S.icon, 'aria-hidden': true }, 'AN'),
@@ -237,6 +251,17 @@
           'Signal K refuses to let AvNav read data. AvNav only uses its login for sending, so enable “Allow Readonly Access” in the ',
           h('a', { href: '/admin/#/security/settings' }, 'Signal K security settings'),
           '. Everyone on your network can then read Signal K data without logging in, but not change it.'),
+        // Without a dongle this only matters to those who gave AvNav devices.
+        dongle && (dongle !== 'none' || saved.passDev) && h('div', { style: { marginTop: 10 } },
+          h('div', { style: { ...S.meta, fontWeight: 600 } }, 'o-charts USB dongle'),
+          h('div', { style: S.report },
+            h('span', { style: { ...S.dot, background: dongle === 'ready' ? GREEN : dongle === 'none' ? GREY : AMBER } }),
+            h('span', { style: { ...S.meta, flex: 1, minWidth: 0 } }, DONGLE[dongle]))),
+        dongle === 'hidden' && !state.ochartsFailing && h('div', { role: 'alert', style: { ...S.notice, ...S.warn } },
+          'Turn on “' + (schema ? schema.passDev.title : 'Access to devices') + '” under Container and save.'),
+        dongle === 'locked' && h('div', { role: 'alert', style: { ...S.notice, ...S.warn } },
+          'Only root may use the dongle. Run this once on the device running Signal K, not in a container, then unplug the dongle and plug it in again:',
+          h('pre', { style: { ...S.log, color: '#333' } }, UDEV_COMMANDS)),
         // Without any visible USB device the o-charts provider crashes at every start.
         state && state.ochartsFailing && h('div', { role: 'alert', style: { ...S.notice, ...S.warn } },
           saved.passDev
