@@ -110,7 +110,13 @@ test('without a password AvNav only knows the gateway', async t => {
   await fs.writeFile(file, '<AVNServer><AVNSignalKHandler password="old"/></AVNServer>');
 
   const gatewayPort = 20000 + (process.pid % 10000);
-  const handler = { manage: true, userName: 'admin', password: 'secret' };
+  // The host an earlier version of the plugin asked for.
+  const handler = {
+    manage: true,
+    host: 'host.containers.internal',
+    userName: 'admin',
+    password: 'secret'
+  };
   await start({ hostNetwork: true, accessRequest: true, gatewayPort, handler });
   const xml = await fs.readFile(file, 'utf8');
   assert.match(xml, new RegExp(`port="${gatewayPort}" host="localhost"`));

@@ -191,7 +191,8 @@
       value => set({ handler: { ...handler, [key]: value } }))
     const handlerValue = key => handler[key] ?? handlerFields[key].default
 
-    const localHost = ['', 'localhost', '127.0.0.1'].includes(String(handler.host || '').trim())
+    const host = String(handler.host || '').trim()
+    const localHost = ['', 'localhost', '127.0.0.1', 'host.containers.internal', 'host.docker.internal'].includes(host)
     // Same condition as in the plugin.
     const canRequest = !!form.hostNetwork && localHost
     const requesting = !!form.accessRequest && canRequest
@@ -342,7 +343,12 @@
           canRequest
             ? input('accessRequest', { ...schema.accessRequest, description: 'You approve AvNav once in Signal K. A username and password entered here are deleted when you save.' }, form.accessRequest,
               value => set({ accessRequest: value }))
-            : h('div', { style: { ...S.hint, marginBottom: 6 } }, '“' + schema.accessRequest.title + '” needs “' + NETWORK.host[0] + '” and no Signal K host below.'),
+            : row('avnav-no-access', schema.accessRequest.title, localHost
+              ? button('Set “Reachable from” to “Whole network”', () => set(NETWORK.host[1]), 'secondary')
+              : button('Use this Signal K server', () => set({ handler: { ...handler, host: '' } }), 'secondary'),
+            localHost
+              ? 'Only possible if AvNav is reachable from the whole network.'
+              : `Only possible with the Signal K server that runs this plugin. The advanced connection settings name another one: ${host}`),
           !requesting && handlerValue('sendData') && HANDLER_LOGIN.map(handlerOption),
           h('details', null,
             h('summary', { style: S.summary }, 'Advanced connection settings'),

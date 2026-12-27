@@ -308,9 +308,18 @@ async function containerConfig(
   return config;
 }
 
+/** Names for the machine Signal K runs on, some only valid in a container. */
+const LOCAL_HOSTS = [
+  '',
+  'localhost',
+  '127.0.0.1',
+  'host.containers.internal',
+  'host.docker.internal'
+];
+
 function isLocalHost(options: PluginOptions): boolean {
   const host = String(options.handler?.host ?? '').trim();
-  return ['', 'localhost', '127.0.0.1'].includes(host);
+  return LOCAL_HOSTS.includes(host);
 }
 
 /** In bridge mode AvNav cannot reach the loopback address of the host. */
