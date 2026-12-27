@@ -26,6 +26,16 @@
     locked: 'Plugged in, but not released on the host',
     ready: 'Plugged in and released'
   }
+  // The plugin's own access to Signal K: colour and text.
+  const ACCESS = {
+    checking: ['AMBER', 'Checking the access to Signal K'],
+    unsecured: ['GREEN', 'Not needed, Signal K runs without security'],
+    pending: ['AMBER', 'Waiting for approval in Signal K'],
+    denied: ['RED', 'Denied in Signal K'],
+    blocked: ['RED', 'Signal K does not accept access requests'],
+    approved: ['GREEN', 'Approved, no password needed'],
+    readonly: ['AMBER', 'Approved for reading only']
+  }
   const UDEV_COMMANDS = [
     `echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="1547", ATTR{idProduct}=="1000", MODE="0666"' | sudo tee /etc/udev/rules.d/98-sglock.rules`,
     'sudo udevadm control --reload-rules'
@@ -35,6 +45,7 @@
   const RED = '#ef4444'
   const AMBER = '#f59e0b'
   const GREY = '#9ca3af'
+  const COLORS = { GREEN, RED, AMBER }
   const S = {
     root: { maxWidth: 640, fontSize: 14, color: '#333' },
     section: { margin: '28px 0 10px', fontSize: 13, fontWeight: 600, letterSpacing: '0.05em', textTransform: 'uppercase', color: '#777' },
@@ -61,6 +72,7 @@
     disabled: { opacity: 0.5, cursor: 'not-allowed' },
     notice: { marginTop: 10, padding: '10px 14px', borderRadius: 8, border: '1px solid', fontSize: 13 },
     warn: { background: '#fffbeb', borderColor: '#fde68a', color: '#92400e' },
+    info: { background: '#eff6ff', borderColor: '#bfdbfe', color: '#1e40af' },
     bad: { background: '#fef2f2', borderColor: '#fecaca', color: '#991b1b' },
     log: { maxHeight: 260, overflow: 'auto', margin: '12px 0 0', padding: '8px 10px', background: '#fff', border: '1px solid #dfe3e6', borderRadius: 6, fontSize: 11, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }
   }
@@ -179,13 +191,19 @@
       value => set({ handler: { ...handler, [key]: value } }))
     const handlerValue = key => handler[key] ?? handlerFields[key].default
 
+    const localHost = ['', 'localhost', '127.0.0.1'].includes(String(handler.host || '').trim())
+    // Same condition as in the plugin.
+    const canRequest = !!form.hostNetwork && localHost
+    const requesting = !!form.accessRequest && canRequest
+
     const network = form.hostNetwork ? 'host' : form.bindAll ? 'lan' : 'local'
     // Only settings that are in use may block saving.
     const invalid = schema ? [
       ...(network !== 'host' && problem(schema.port, form.port) ? [schema.port.title] : []),
       ...Object.keys(handlerFields)
         .filter(key => handlerValue('manage') && problem(handlerFields[key], handler[key]))
-        .map(key => handlerFields[key].title)
+        .map(key => handlerFields[key].title),
+      ...(requesting && handlerValue('manage') && problem(schema.gatewayPort, form.gatewayPort) ? [schema.gatewayPort.title] : [])
     ] : []
     const dirty = JSON.stringify(form) !== JSON.stringify(saved)
 
@@ -214,7 +232,25 @@
       }
     }
 
+    const report = (key, title, color, text) => h('div', { key, style: S.report },
+      h('span', { style: { ...S.dot, background: color } }),
+      h('span', { style: { flex: '0 0 60px', fontWeight: 500 } }, title),
+      h('span', { style: { ...S.meta, flex: 1, minWidth: 0 } }, text))
+
+    /** What the user has to do for the access without a password. */
+    function accessNotice ({ state, openForAll }) {
+      const link = (href, text) => h('a', { href: '/admin/#/security/' + href }, text)
+      const notice = (look, ...content) => h('div', { role: 'status', style: { ...S.notice, ...S[look] } }, ...content)
+      if (state === 'pending') return notice('warn', 'Approve “AvNav” under ', link('access/requests', 'Security → Access Requests'), '. Until then AvNav can only read what Signal K shows without a login, and send nothing.')
+      if (state === 'denied') return notice('warn', 'To ask again, press Save below and then approve “AvNav” under ', link('access/requests', 'Security → Access Requests'), '.')
+      if (state === 'blocked') return notice('warn', 'Turn on “Allow New Device Registration” in the ', link('settings', 'Signal K security settings'), '. The plugin then asks again.')
+      if (state === 'readonly') return notice('warn', 'AvNav cannot send waypoints and alarms. Give the device “AvNav” read/write permission under ', link('devices', 'Security → Devices'), '.')
+      if (state === 'approved' && openForAll) return notice('info', 'AvNav no longer needs “Allow Readonly Access”. You can turn it off in the ', link('settings', 'Signal K security settings'), ' if no other device reads Signal K without a login.')
+      return null
+    }
+
     function statusCard () {
+      const access = state && state.access
       const up = !!(state && state.container === 'running')
       const ready = up && !!state.version
       const color = !state || !state.enabled ? GREY : state.failed || (state.container && !up) ? RED : ready ? GREEN : AMBER
@@ -228,6 +264,8 @@
         text = !state.enabled ? 'The plugin is disabled.' : state.container && !up ? `The container is not running (${state.container}).` : state.text
       }
       const reports = Object.keys(REPORTS)
+        // With its own access the plugin knows more than AvNav about the login.
+        .filter(name => !(access && name === 'authentication'))
         .map(name => state && state.signalk && state.signalk.find(item => item.name === name))
         .filter(Boolean)
 
@@ -240,14 +278,17 @@
             h('div', { style: S.title }, 'AvNav', state && state.version ? ' ' + state.version : ''),
             h('div', { role: 'status', style: S.meta }, text)),
           h('span', { style: { ...S.dot, background: color } })),
-        reports.length > 0 && h('div', { style: { marginTop: 10 } },
+        (access || reports.length > 0) && h('div', { style: { marginTop: 10 } },
           h('div', { style: { ...S.meta, fontWeight: 600 } }, 'Connection to Signal K'),
-          reports.map(item => h('div', { key: item.name, style: S.report },
-            h('span', { style: { ...S.dot, background: item.status === 'NMEA' ? GREEN : item.status === 'ERROR' ? RED : AMBER } }),
-            h('span', { style: { flex: '0 0 60px', fontWeight: 500 } }, REPORTS[item.name]),
-            h('span', { style: { ...S.meta, flex: 1, minWidth: 0 } }, item.info)))),
+          access && report('access', 'Access', COLORS[ACCESS[access.state][0]], ACCESS[access.state][1]),
+          reports.map(item => report(item.name, REPORTS[item.name], item.status === 'NMEA' ? GREEN : item.status === 'ERROR' ? RED : AMBER, item.info))),
+        access && accessNotice(access),
+        state && state.routes && h('div', { style: { marginTop: 10 } },
+          h('div', { style: { ...S.meta, fontWeight: 600 } }, 'Routes'),
+          report('routes', 'Sync', state.routes.error ? RED : GREEN,
+            state.routes.error || (state.routes.synced === 1 ? '1 route is the same in AvNav and Signal K' : state.routes.synced + ' routes are the same in AvNav and Signal K'))),
         // AvNav reads without its login, so Signal K has to allow that.
-        reports.length > 0 && state.signalk.some(item => item.name !== 'authentication' && item.info.includes('HTTP Error 401')) && h('div', { role: 'alert', style: { ...S.notice, ...S.warn } },
+        !access && reports.length > 0 && state.signalk.some(item => item.name !== 'authentication' && item.info.includes('HTTP Error 401')) && h('div', { role: 'alert', style: { ...S.notice, ...S.warn } },
           'Signal K refuses to let AvNav read data. AvNav only uses its login for sending, so enable “Allow Readonly Access” in the ',
           h('a', { href: '/admin/#/security/settings' }, 'Signal K security settings'),
           '. Everyone on your network can then read Signal K data without logging in, but not change it.'),
@@ -298,12 +339,22 @@
           value => set({ handler: { ...handler, manage: value } })),
         handlerValue('manage') && h(React.Fragment, null,
           HANDLER_MAIN.map(handlerOption),
-          handlerValue('sendData') && HANDLER_LOGIN.map(handlerOption),
+          canRequest
+            ? input('accessRequest', { ...schema.accessRequest, description: 'You approve AvNav once in Signal K. A username and password entered here are deleted when you save.' }, form.accessRequest,
+              value => set({ accessRequest: value }))
+            : h('div', { style: { ...S.hint, marginBottom: 6 } }, '“' + schema.accessRequest.title + '” needs “' + NETWORK.host[0] + '” and no Signal K host below.'),
+          !requesting && handlerValue('sendData') && HANDLER_LOGIN.map(handlerOption),
           h('details', null,
             h('summary', { style: S.summary }, 'Advanced connection settings'),
             Object.keys(handlerFields)
               .filter(key => !['manage', ...HANDLER_MAIN, ...HANDLER_LOGIN].includes(key))
-              .map(handlerOption))),
+              // Set by the plugin.
+              .filter(key => !(requesting && ['port', 'chartProxyMode'].includes(key)))
+              .map(handlerOption),
+            requesting && option('gatewayPort'))),
+
+        section('Routes'),
+        option('syncRoutes'),
 
         section('Container'),
         option('autoUpdate'),
@@ -315,8 +366,14 @@
 
         h('div', { style: S.actions },
           button('Save', () => {
-            props.save(form)
-            setSaved(form)
+            const next = { ...form }
+            if (requesting && handlerValue('manage')) {
+              const { userName, password, ...rest } = handler
+              next.handler = rest
+            }
+            props.save(next)
+            setForm(next)
+            setSaved(next)
           }, 'primary', invalid.length > 0),
           h('span', { style: S.hint }, invalid.length > 0 ? 'Please correct: ' + invalid.join(', ') : dirty ? 'Unsaved changes' : ''))))
   }

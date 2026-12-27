@@ -163,11 +163,11 @@ const ENTITIES: Record<string, string> = {
   gt: '>'
 };
 
-function escapeXml(value: string): string {
+export function escapeXml(value: string): string {
   return value.replace(/[&"<>\t\n\r]/g, char => `&#${char.charCodeAt(0)};`);
 }
 
-function unescapeXml(value: string): string {
+export function unescapeXml(value: string): string {
   return value.replace(
     /&(?:#x([\da-f]+)|#(\d+)|(\w+));/gi,
     (entity, hex, decimal, name) => {
@@ -263,7 +263,7 @@ export function updateHandlerXml(xml: string, options: HandlerOptions): string {
 }
 
 /** Writes through a temporary file, so a partial file is never left behind. */
-async function writeAtomic(
+export async function writeAtomic(
   file: string,
   content: string,
   mode: number
