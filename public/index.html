@@ -37,11 +37,8 @@
           return show('Please log in to Signal K first.', ['Log in', '/admin/#/login'])
         }
         if (!res.ok) throw new Error()
-        const { port, ready, localOnly, text } = await res.json()
+        const { port, ready, text } = await res.json()
 
-        if (localOnly && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
-          return show('AvNav is only available on the device running Signal K. Set “Reachable from” to “Whole network” to open it here.', SETTINGS)
-        }
         const url = `http://${location.hostname}:${port}/`
         if (ready) return location.replace(url)
         show(text, port ? ['Open anyway', url] : SETTINGS)

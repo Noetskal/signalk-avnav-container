@@ -9,6 +9,7 @@ const createPlugin = require('../dist/index.js');
 async function setup(t, overrides = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'avnav-'));
   const calls = [];
+  const self = {};
   const waiters = [];
   const report = kind => message => {
     if (/^(Starting|Downloading)/.test(message)) return;
@@ -19,7 +20,8 @@ async function setup(t, overrides = {}) {
     error() {},
     setPluginStatus: report('status'),
     setPluginError: report('error'),
-    getDataDirPath: () => dir
+    getDataDirPath: () => dir,
+    getSelfPath: () => self.speed
   };
   globalThis.__signalk_containerManager = {
     whenReady: async () => {},
@@ -34,6 +36,7 @@ async function setup(t, overrides = {}) {
     getState: async () => 'running',
     getLogs: async () => ['line'],
     execInContainer: async () => ({ stdout: 'locked\n' }),
+    probeHostDevice: async () => ({ exists: true, nodes: ['usb-GPS-if00'] }),
     updates: {
       register: () => {},
       unregister: () => {},
@@ -52,73 +55,120 @@ async function setup(t, overrides = {}) {
       waiters.push(resolve);
       plugin.start(options);
     });
-  return { dir, calls, plugin, start, names: () => calls.map(([name]) => name) };
+  return { dir, self, calls, plugin, start, names: () => calls.map(([name]) => name) };
 }
 
-test('bridge mode publishes the ports', async t => {
+const CONFIG = '<AVNServer><AVNHttpServer httpPort="8080"/><AVNUsbSerialReader allowUnknown="true"/><AVNSignalKHandler/></AVNServer>';
+
+/** Also returns functions that start with a configuration and read it. */
+async function setupConfig(t, overrides) {
+  const result = await setup(t, overrides);
+  const file = path.join(result.dir, 'avnav-data', 'avnav_server.xml');
+  await fs.mkdir(path.dirname(file));
+  await fs.writeFile(file, CONFIG);
+  return {
+    ...result,
+    read: () => fs.readFile(file, 'utf8'),
+    restart: async options => {
+      result.calls.length = 0;
+      await result.plugin.stop({ reason: 'restart' });
+      return result.start(options);
+    }
+  };
+}
+
+test('uses host networking and no devices by default', async t => {
   const { dir, calls, start } = await setup(t);
-  const result = await start({ port: 8085, bindAll: true, mapOchartsPort: true });
-  assert.deepEqual(result, {
-    kind: 'status',
-    message: 'AvNav running on port 8085'
-  });
+  assert.deepEqual(await start({}), { kind: 'status', message: 'AvNav running on port 8080' });
   assert.deepEqual(calls[0][1], {
     image: 'xfreex/avnav-daily',
     tag: 'latest',
     volumes: { '/var/lib/avnav': path.join(dir, 'avnav-data') },
-    ports: { '8080/tcp': '0.0.0.0:8085', '8083/tcp': '0.0.0.0:8083' }
+    networkMode: 'host'
   });
 });
 
-test('host mode without ports, with devices', async t => {
-  const { calls, start } = await setup(t);
-  await start({ hostNetwork: true, passDev: true, imageTag: '20261112' });
-  const config = calls[0][1];
-  assert.equal(config.networkMode, 'host');
-  assert.equal(config.ports, undefined);
-  assert.equal(config.tag, '20261112');
-  assert.equal(config.devices[0], '/dev');
+test('another port is set in AvNav and taken back', async t => {
+  const { start, restart, read, names } = await setupConfig(t);
+  assert.equal((await start({ port: 8085 })).message, 'AvNav running on port 8085');
+  assert.match(await read(), /httpPort="8085"/);
+  await restart({});
+  assert.equal(await read(), CONFIG);
+  await restart({});
+  assert.deepEqual(names(), ['ensureRunning']);
+  assert.match((await restart({ port: 8083 })).message, /reserved for o-charts/);
 });
 
-test('handler: AvNav is only stopped when something changes', async t => {
-  const { dir, calls, start, plugin, names } = await setup(t);
-  const file = path.join(dir, 'avnav-data', 'avnav_server.xml');
-  await fs.mkdir(path.dirname(file));
-  await fs.writeFile(file, '<AVNServer><AVNSignalKHandler/></AVNServer>');
+test('AvNav only gets the chosen USB devices', async t => {
+  const { calls, start, restart, read, names } = await setupConfig(t);
+  const options = { usbDevices: ['usb-GPS-if00', '../../sda'] };
+  await start(options);
+  const config = calls[0][1];
+  assert.equal(config.devices[0], '/dev');
+  assert.deepEqual(config.env, { AVNAV_ADDSERIAL: '/dev/serial/by-id/usb-GPS-if00' });
+  assert.match(await read(), /<AVNUsbSerialReader allowUnknown="true" enabled="False"\/>/);
+  assert.match(await read(), /<AVNSerialReader name="GPS" port="\/dev\/serial\/by-id\/usb-GPS-if00"/);
+  await restart(options);
+  assert.deepEqual(names(), ['ensureRunning']);
 
-  // In bridge mode localhost would be the AvNav container itself.
-  const options = { handler: { manage: true, host: 'localhost', port: 3000 } };
+  await restart({ ocharts: true });
+  assert.equal(calls[0][1].env, undefined);
+  assert.equal(calls[0][1].devices[0], '/dev');
+  assert.doesNotMatch(await read(), /AVNSerialReader/);
+});
+
+test('settings from before 0.10 leave the USB devices as they are', async t => {
+  const { calls, start, read, names } = await setupConfig(t);
+  await start({ hostNetwork: true, passDev: true, port: 1 });
+  assert.equal(calls[0][1].devices[0], '/dev');
+  assert.deepEqual(names(), ['ensureRunning']);
+  assert.equal(await read(), CONFIG);
+});
+
+test('connection: AvNav is only stopped when something changes', async t => {
+  const { start, restart, read, names } = await setupConfig(t);
+  const options = { handler: { manage: true, host: 'boat', port: 3000 } };
   process.env.PORT = '80';
   t.after(() => delete process.env.PORT);
   await start(options);
   assert.deepEqual(names(), ['ensureRunning', 'stop', 'start']);
-  assert.match(await fs.readFile(file, 'utf8'), /port="80" host="host.containers.internal"/);
-
-  calls.length = 0;
-  await plugin.stop({ reason: 'restart' });
-  await start(options);
+  assert.match(await read(), / host="localhost" port="80"/);
+  await restart(options);
   assert.deepEqual(names(), ['ensureRunning']);
 });
 
-test('USB serial devices are left alone when set', async t => {
-  const { dir, calls, start, plugin, names } = await setup(t);
-  const file = path.join(dir, 'avnav-data', 'avnav_server.xml');
-  await fs.mkdir(path.dirname(file));
-  const original = '<AVNServer><AVNUsbSerialReader allowUnknown="true"/></AVNServer>';
-  await fs.writeFile(file, original);
+test('without a password AvNav only knows the gateway', async t => {
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('not started');
+  });
+  // The first port is taken, so the next one has to be used.
+  const blocker = require('node:http').createServer();
+  await new Promise(resolve => blocker.once('error', resolve).listen(3081, '127.0.0.1', resolve));
+  t.after(() => blocker.close());
 
-  await start({ passDev: true });
-  assert.deepEqual(names(), ['ensureRunning']);
-  assert.equal(await fs.readFile(file, 'utf8'), original);
-
-  for (const expected of [['ensureRunning', 'stop', 'start'], ['ensureRunning']]) {
-    calls.length = 0;
-    await plugin.stop({ reason: 'restart' });
-    await start({ passDev: true, usbSerial: 'off' });
-    assert.deepEqual(names(), expected);
-    assert.match(await fs.readFile(file, 'utf8'), /<AVNUsbSerialReader allowUnknown="true" enabled="False"\/>/);
-  }
+  const { start, read } = await setupConfig(t);
+  await start({
+    accessRequest: true,
+    handler: { manage: true, userName: 'admin', password: 'secret' }
+  });
+  const xml = await read();
+  const port = Number(/host="localhost" port="(\d+)"/.exec(xml)[1]);
+  assert.ok(port > 3081);
+  assert.match(xml, /chartProxyMode="always"/);
+  assert.doesNotMatch(xml, /secret|admin/);
+  assert.equal(await fetchStatus(port), 403);
 });
+
+function fetchStatus(port) {
+  return new Promise((resolve, reject) => {
+    require('node:http')
+      .get({ host: '127.0.0.1', port, path: '/' }, res => {
+        res.resume();
+        resolve(res.statusCode);
+      })
+      .on('error', reject);
+  });
+}
 
 test('disabling during the start leaves no container running', async t => {
   let release;
@@ -159,7 +209,7 @@ test('updates after each check by the container manager', async t => {
   });
   let last = result('stored', true);
   let registered = 0;
-  const { names, calls, start, plugin } = await setup(t, {
+  const { self, names, calls, start, plugin } = await setup(t, {
     updates: {
       register: () => registered++,
       unregister: () => registered--,
@@ -185,6 +235,12 @@ test('updates after each check by the container manager', async t => {
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[1][1], { ...calls[0][1], autoUpdateOnFloatingTag: true });
   last = result('2', true);
+  // Not under way; an old speed does not count.
+  const now = new Date().toISOString();
+  self.speed = { value: 3, timestamp: now };
+  await minute();
+  assert.equal(calls.length, 2);
+  self.speed = { value: 3, timestamp: '2026-01-01T00:00:00Z' };
   await minute();
   await minute();
   assert.deepEqual(names(), Array(3).fill('ensureRunning'));
@@ -246,7 +302,7 @@ test('panel state shows AvNav without passing on the password', async t => {
   t.mock.method(globalThis, 'fetch', async url =>
     Response.json(answers[new URL(url).pathname])
   );
-  const { start, plugin } = await setup(t);
+  const { start, plugin } = await setupConfig(t);
   const request = routes(plugin);
 
   assert.equal((await request('GET /state')).body.enabled, false);
@@ -261,12 +317,22 @@ test('panel state shows AvNav without passing on the password', async t => {
     signalk: [{ name: 'main', status: 'NMEA', info: 'connected' }],
     ochartsFailing: true,
     dongle: 'locked',
+    routes: null,
+    access: null,
+    updatesPaused: false,
     lastUpdateCheck: null
+  });
+  // This machine may have devices of its own.
+  const { readdir } = fs;
+  t.mock.method(fs, 'readdir', async (dir, ...rest) =>
+    dir === '/dev/serial/by-id' ? [] : readdir(dir, ...rest)
+  );
+  assert.deepEqual((await request('GET /usb')).body, {
+    devices: [{ id: 'usb-GPS-if00', title: 'GPS', radio: false }]
   });
   assert.deepEqual((await request('GET /log')).body, { lines: ['line'] });
   assert.deepEqual((await request('GET /webapp')).body, {
     port: 8085,
-    localOnly: true,
     ready: true,
     text: 'Waiting for AvNav'
   });
@@ -305,4 +371,23 @@ test('starts AvNav again if an earlier stop still takes effect', async t => {
   t.mock.timers.tick(20_000);
   for (let i = 0; i < 20; i++) await new Promise(setImmediate);
   assert.deepEqual(names(), ['ensureRunning', 'ensureRunning']);
+});
+
+test('the panel gets converted settings and the versions', async t => {
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    requests++;
+    return Response.json({
+      results: ['latest', '20261106', '20261112', 'test'].map(name => ({ name }))
+    });
+  });
+  const { plugin } = await setup(t);
+  const request = routes(plugin);
+  const { options, properties } = (await request('POST /settings')).body;
+  assert.equal(options.ocharts, false);
+  assert.equal(properties.port.default, 8080);
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual((await request('GET /versions')).body, { versions: ['20261112', '20261106'] });
+  }
+  assert.equal(requests, 1);
 });
