@@ -147,7 +147,7 @@
         control = h('input', { ...common, type: 'checkbox', style: S.checkbox, checked: current, onChange: e => change(e.target.checked) })
       } else if (field.enum) {
         control = h('select', { ...common, style: S.input, value: current, onChange: e => change(e.target.value) },
-          field.enum.map(option => h('option', { key: option }, option)))
+          field.enum.map((option, i) => h('option', { key: option, value: option }, field.enumNames ? field.enumNames[i] : option)))
       } else if (field.type === 'integer') {
         control = h('input', {
           ...common,
@@ -308,6 +308,8 @@
         section('Container'),
         option('autoUpdate'),
         option('passDev'),
+        // Without devices AvNav cannot open any.
+        form.passDev && option('usbSerial'),
         h('details', null,
           h('summary', { style: S.summary }, 'Advanced container settings'),
           option('imageTag'),

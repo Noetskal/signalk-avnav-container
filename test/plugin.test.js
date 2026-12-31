@@ -100,6 +100,26 @@ test('handler: AvNav is only stopped when something changes', async t => {
   assert.deepEqual(names(), ['ensureRunning']);
 });
 
+test('USB serial devices are left alone when set', async t => {
+  const { dir, calls, start, plugin, names } = await setup(t);
+  const file = path.join(dir, 'avnav-data', 'avnav_server.xml');
+  await fs.mkdir(path.dirname(file));
+  const original = '<AVNServer><AVNUsbSerialReader allowUnknown="true"/></AVNServer>';
+  await fs.writeFile(file, original);
+
+  await start({ passDev: true });
+  assert.deepEqual(names(), ['ensureRunning']);
+  assert.equal(await fs.readFile(file, 'utf8'), original);
+
+  for (const expected of [['ensureRunning', 'stop', 'start'], ['ensureRunning']]) {
+    calls.length = 0;
+    await plugin.stop({ reason: 'restart' });
+    await start({ passDev: true, usbSerial: 'off' });
+    assert.deepEqual(names(), expected);
+    assert.match(await fs.readFile(file, 'utf8'), /<AVNUsbSerialReader allowUnknown="true" enabled="False"\/>/);
+  }
+});
+
 test('disabling during the start leaves no container running', async t => {
   let release;
   const { plugin, names, calls } = await setup(t, {

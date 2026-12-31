@@ -6,7 +6,7 @@ const test = require('node:test');
 
 const {
   hasHandler,
-  updateHandlerFile,
+  updateConfigFile,
   updateHandlerXml
 } = require('../dist/handler.js');
 
@@ -84,7 +84,7 @@ test('writes file and backup', async t => {
   const original = wrap('<AVNSignalKHandler/>');
   await fs.writeFile(file, original, { mode: 0o640 });
 
-  await updateHandlerFile(dir, { port: 3001 });
+  await updateConfigFile(dir, xml => updateHandlerXml(xml, { port: 3001 }));
 
   const backup = path.join(dir, 'backups', 'avnav_server.xml.bak');
   assert.match(await fs.readFile(file, 'utf8'), /port="3001"/);
