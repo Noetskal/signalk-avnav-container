@@ -8,10 +8,16 @@ import {
   CONFIG_FILE,
   HANDLER_FIELDS,
   hasHandler,
-  updateHandlerFile,
+  updateConfigFile,
   updateHandlerXml,
   type HandlerOptions
 } from './handler';
+import {
+  isCompleteConfig,
+  updateUsbSerialXml,
+  USB_SERIAL_MODES,
+  type UsbSerialMode
+} from './usbserial';
 
 const PLUGIN_ID = 'signalk-avnav-container';
 const CONTAINER_NAME = 'avnav';
@@ -33,6 +39,7 @@ interface PluginOptions {
   hostNetwork?: boolean;
   dataDir?: string;
   passDev?: boolean;
+  usbSerial?: UsbSerialMode;
   imageTag?: string;
   autoUpdate?: boolean;
   handler?: HandlerOptions;
@@ -151,6 +158,17 @@ const schema = {
         'Needed for o-charts and devices connected to AvNav. An o-charts USB ' +
         'dongle also needs a udev rule on the host, see the README.',
       default: false
+    },
+    usbSerial: {
+      type: 'string',
+      title: 'USB serial devices in AvNav',
+      description:
+        'AvNav opens every USB serial device it finds, such as a GPS or AIS ' +
+        'receiver, but also a Zigbee dongle another program needs. Choose ' +
+        '"Do not use" to prevent that. An o-charts USB dongle keeps working.',
+      default: 'keep',
+      enum: [...USB_SERIAL_MODES],
+      enumNames: ['As set in AvNav', 'Use', 'Do not use']
     },
     imageTag: {
       type: 'string',
@@ -297,7 +315,9 @@ function resolveHandlerOptions(
 /** Waits until AvNav has written its configuration on the first start. */
 async function waitForConfig(
   dataDir: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  isReady: (xml: string) => boolean,
+  missing: string
 ): Promise<string> {
   const file = path.join(dataDir, CONFIG_FILE);
   const deadline = Date.now() + 60_000;
@@ -305,14 +325,14 @@ async function waitForConfig(
   while (Date.now() < deadline) {
     try {
       const xml = await fs.readFile(file, 'utf8');
-      if (hasHandler(xml)) return xml;
+      if (isReady(xml)) return xml;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     await sleep(1000, undefined, { signal });
   }
 
-  throw new Error(`No Signal K handler found in ${file}`);
+  throw new Error(`${missing} in ${file}`);
 }
 
 const runningOn = (port: number) => `AvNav running on port ${port}`;
@@ -428,6 +448,24 @@ export = (app: SignalKApp) => {
     }
   }
 
+  /** Changes AvNav's configuration; only stops AvNav if something changes. */
+  async function applyConfig(
+    manager: ContainerManager,
+    dataDir: string,
+    xml: string,
+    update: (xml: string) => string
+  ): Promise<void> {
+    if (update(xml) === xml) return;
+
+    await manager.stop(CONTAINER_NAME);
+    try {
+      await updateConfigFile(dataDir, update);
+    } finally {
+      await manager.start(CONTAINER_NAME);
+    }
+    app.debug('AvNav configuration updated');
+  }
+
   async function run(
     options: PluginOptions,
     signal: AbortSignal
@@ -454,20 +492,24 @@ export = (app: SignalKApp) => {
       await manager.ensureRunning(CONTAINER_NAME, config);
       signal.throwIfAborted();
 
+      const usbSerial = options.usbSerial ?? 'keep';
+      if (usbSerial !== 'keep') {
+        await applyConfig(
+          manager,
+          dataDir,
+          await waitForConfig(dataDir, signal, isCompleteConfig, 'No configuration'),
+          xml => updateUsbSerialXml(xml, usbSerial)
+        );
+      }
+
       if (options.handler?.manage) {
         const handler = resolveHandlerOptions(app, options);
-        const xml = await waitForConfig(dataDir, signal);
-
-        // Only stop AvNav if something really changes.
-        if (updateHandlerXml(xml, handler) !== xml) {
-          await manager.stop(CONTAINER_NAME);
-          try {
-            await updateHandlerFile(dataDir, handler);
-          } finally {
-            await manager.start(CONTAINER_NAME);
-          }
-          app.debug('AvNav Signal K handler updated');
-        }
+        await applyConfig(
+          manager,
+          dataDir,
+          await waitForConfig(dataDir, signal, hasHandler, 'No Signal K handler'),
+          xml => updateHandlerXml(xml, handler)
+        );
       }
     } finally {
       // Disabled during the start: the container must not keep running.

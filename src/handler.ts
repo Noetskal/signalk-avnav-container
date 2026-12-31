@@ -281,16 +281,16 @@ async function writeAtomic(
 }
 
 /**
- * Updates avnav_server.xml and keeps the previous version as
+ * Applies a change to avnav_server.xml and keeps the previous version as
  * backups/avnav_server.xml.bak. AvNav must not be running.
  */
-export async function updateHandlerFile(
+export async function updateConfigFile(
   dataDir: string,
-  options: HandlerOptions
+  update: (xml: string) => string
 ): Promise<void> {
   const file = path.join(dataDir, CONFIG_FILE);
   const original = await fs.readFile(file, 'utf8');
-  const updated = updateHandlerXml(original, options);
+  const updated = update(original);
 
   if (updated === original) return;
 

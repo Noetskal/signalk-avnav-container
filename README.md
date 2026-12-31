@@ -55,6 +55,7 @@ and offers *Open AvNav*, *Update now* and *Show log*.
 | Set up by this plugin | off | connect AvNav to Signal K, see below |
 | Update AvNav automatically | on | see below |
 | Access to devices (/dev) | off | for o-charts, see below, and devices connected to AvNav |
+| USB serial devices in AvNav | as set in AvNav | *Do not use* leaves them to other programs, see below |
 | AvNav image tag | `latest` | or a fixed build such as `20261112` |
 | AvNav data directory | `avnav-data` | relative to `~/.signalk/plugin-config-data/signalk-avnav-container/`, or absolute |
 
@@ -108,6 +109,20 @@ previous file is kept as `backups/avnav_server.xml.bak`.
 
 While the dongle is plugged in, the panel shows whether AvNav may use it.
 
+### Zigbee dongles and other USB serial devices
+
+With *Access to devices (/dev)*, AvNav opens every USB serial device it finds and
+tries to read NMEA data from it. A Zigbee dongle used by Zigbee2MQTT then stops
+working. Set *USB serial devices in AvNav* to *Do not use* and save. The plugin turns off
+the `<AVNUsbSerialReader>` entry of `avnav_server.xml` and restarts AvNav once. Then unplug
+the Zigbee dongle, plug it in again and restart Zigbee2MQTT.
+
+- An o-charts USB dongle keeps working, it is not a serial device.
+- AvNav then also ignores a GPS or AIS receiver connected by USB. Connect it to
+  Signal K instead.
+- `allowUnknown="false"` in AvNav is not enough: up to image `20261112`, AvNav opens
+  the devices nevertheless.
+
 ### Data directory when Signal K runs in a container
 
 The data directory must be on a host directory that is bind-mounted into the
@@ -121,7 +136,7 @@ npm install
 npm test
 ```
 
-`src/handler.ts` edits `avnav_server.xml`, `src/index.ts` controls the container and
+`src/handler.ts` and `src/usbserial.ts` edit `avnav_server.xml`, `src/index.ts` controls the container and
 `public/remoteEntry.js` is the configuration panel. `public/index.html` is the
 entry under *Webapps* and forwards to AvNav.
 
