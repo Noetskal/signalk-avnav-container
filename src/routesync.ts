@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { writeAtomic } from './handler';
+import { writeAtomic } from './avnavconfig';
 import {
   fromResource,
   parseGpx,

@@ -126,7 +126,7 @@ test('ends open streams for a new token', async t => {
   await closed;
 });
 
-test('names the port if it is in use', async t => {
+test('fails if the port is in use', async t => {
   const { port } = await setup(t);
-  await assert.rejects(openGateway(port, 1, () => null), new RegExp(`Port ${port}`));
+  await assert.rejects(openGateway(port, 1, () => null), { code: 'EADDRINUSE' });
 });

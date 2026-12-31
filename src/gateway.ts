@@ -30,6 +30,7 @@ const DROPPED = new Set([
 ]);
 
 export interface Gateway {
+  port: number;
   /**
    * Ends the open streams, AvNav then opens new ones. Signal K checks the token
    * only when a stream is opened.
@@ -174,13 +175,7 @@ export async function openGateway(
   });
 
   await new Promise<void>((resolve, reject) => {
-    server.once('error', (error: NodeJS.ErrnoException) =>
-      reject(
-        error.code === 'EADDRINUSE'
-          ? new Error(`Port ${port} for signing in without a password is in use`)
-          : error
-      )
-    );
+    server.once('error', reject);
     server.listen(port, LOCAL, resolve);
   });
 
@@ -189,6 +184,7 @@ export async function openGateway(
   };
 
   return {
+    port,
     dropStreams,
     close: () =>
       new Promise(resolve => {

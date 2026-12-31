@@ -4,30 +4,35 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import { Access } from './access';
 import { queryAvnav } from './avnav';
-import { dongleCommand, parseDongle, type DongleState } from './dongle';
-import { openGateway, type Gateway } from './gateway';
 import {
   CONFIG_FILE,
-  HANDLER_FIELDS,
+  DEFAULT_PORT,
   hasHandler,
   updateConfigFile,
   updateHandlerXml,
-  type HandlerOptions
-} from './handler';
+  updatePortXml,
+  updateUsbXml,
+  type SignalKConnection
+} from './avnavconfig';
+import { dongleCommand, parseDongle, type DongleState } from './dongle';
+import { openGateway, type Gateway } from './gateway';
 import {
-  isCompleteConfig,
-  updateUsbSerialXml,
-  USB_SERIAL_MODES,
-  type UsbSerialMode
-} from './usbserial';
+  migrateOptions,
+  type PluginOptions
+} from './options';
 import { RouteSync, type ResourcesApi } from './routesync';
+import { SERIAL_DIR, listDevices, validDevices } from './usb';
+import { listVersions } from './versions';
+import { isCompleteConfig } from './xml';
 
 const PLUGIN_ID = 'signalk-avnav-container';
 const CONTAINER_NAME = 'avnav';
 const IMAGE = 'xfreex/avnav-daily';
 const DEFAULT_TAG = 'latest';
-const DEFAULT_PORT = 8080;
-const DEFAULT_GATEWAY_PORT = 3081;
+// Only reachable on this machine; the next free port is used.
+const GATEWAY_PORT = 3081;
+const GATEWAY_PORTS = 20;
+const OCHARTS_PORT = 8083;
 const DEFAULT_DATA_DIR = 'avnav-data';
 const USB_DIR = '/dev/bus/usb';
 // The panel asks every 3 s; each check starts a process in the container.
@@ -36,22 +41,9 @@ const ROUTE_SYNC_MS = 15_000;
 const UPDATE_POLL_MS = 60_000;
 // Longer than the 10 s the runtime gives a container to stop.
 const STOP_GRACE_MS = 20_000;
-
-interface PluginOptions {
-  port?: number;
-  mapOchartsPort?: boolean;
-  bindAll?: boolean;
-  hostNetwork?: boolean;
-  dataDir?: string;
-  passDev?: boolean;
-  usbSerial?: UsbSerialMode;
-  imageTag?: string;
-  autoUpdate?: boolean;
-  syncRoutes?: boolean;
-  accessRequest?: boolean;
-  gatewayPort?: number;
-  handler?: HandlerOptions;
-}
+// About 1 kn; an older speed says nothing about now.
+const MOVING_MS = 0.5;
+const SPEED_MAX_AGE_MS = 10 * 60_000;
 
 interface UpdateCheckResult {
   updateAvailable: boolean;
@@ -71,6 +63,10 @@ interface ContainerManager {
   imageExists(image: string): Promise<boolean>;
   getState(name: string): Promise<string>;
   execInContainer(name: string, command: string[]): Promise<{ stdout: string }>;
+  /** Missing before signalk-container 1.30. */
+  probeHostDevice?(
+    path: string
+  ): Promise<{ exists: boolean; nodes: string[] } | null>;
   getLogs(name: string, options: { tail: number }): Promise<string[]>;
   updates: {
     register(registration: Record<string, unknown>): void;
@@ -86,6 +82,7 @@ interface SignalKApp {
   setPluginStatus(message: string): void;
   setPluginError(message: string): void;
   getDataDirPath(): string;
+  getSelfPath?(path: string): { value?: unknown; timestamp?: string } | undefined;
   /** Missing in servers before 2.0. */
   resourcesApi?: ResourcesApi;
   config?: { settings?: { port?: number } };
@@ -93,6 +90,7 @@ interface SignalKApp {
 
 interface Request {
   is(type: string): unknown;
+  body?: unknown;
 }
 
 interface Response {
@@ -114,7 +112,7 @@ interface Running {
   manager: ContainerManager;
   config: Record<string, unknown>;
   port: number;
-  localOnly: boolean;
+  autoUpdate: boolean;
   signal: AbortSignal;
   routes?: { synced: number; error: string | null };
   dongle?: { checkedAt: number; state: Promise<DongleState> };
@@ -130,29 +128,30 @@ const schema = {
     port: {
       type: 'integer',
       title: 'AvNav web port',
+      description: `Change it if another program uses port ${DEFAULT_PORT}.`,
       default: DEFAULT_PORT,
-      minimum: 1,
+      minimum: 1024,
       maximum: 65535
     },
-    mapOchartsPort: {
+    ocharts: {
       type: 'boolean',
-      title: 'Open port 8083',
-      description: 'Needed for o-charts.',
+      title: 'o-charts',
+      description: 'Lets AvNav use o-charts and its USB dongle.',
       default: false
     },
-    bindAll: {
-      type: 'boolean',
-      title: 'Bind to 0.0.0.0',
+    usbDevices: {
+      type: 'array',
+      title: 'USB devices',
       description:
-        'Make AvNav reachable from other devices. ' +
-        'When disabled, only this machine can open it. Ignored in host mode.',
-      default: false
+        `Names in ${SERIAL_DIR} of the GPS, AIS and NMEA devices AvNav reads.`,
+      items: { type: 'string' },
+      default: []
     },
-    hostNetwork: {
-      type: 'boolean',
-      title: 'Use host networking',
-      description: 'Use host mode instead of bridge mode.',
-      default: false
+    imageTag: {
+      type: 'string',
+      title: 'AvNav version',
+      description: `Tag of ${IMAGE}. A fixed version is not updated.`,
+      default: DEFAULT_TAG
     },
     dataDir: {
       type: 'string',
@@ -162,36 +161,11 @@ const schema = {
         `resolved inside plugin-config-data/${PLUGIN_ID}/.`,
       default: DEFAULT_DATA_DIR
     },
-    passDev: {
-      type: 'boolean',
-      title: 'Access to devices (/dev)',
-      description:
-        'Needed for o-charts and devices connected to AvNav. An o-charts USB ' +
-        'dongle also needs a udev rule on the host, see the README.',
-      default: false
-    },
-    usbSerial: {
-      type: 'string',
-      title: 'USB serial devices in AvNav',
-      description:
-        'AvNav opens every USB serial device it finds, such as a GPS or AIS ' +
-        'receiver, but also a Zigbee dongle another program needs. Choose ' +
-        '"Do not use" to prevent that. An o-charts USB dongle keeps working.',
-      default: 'keep',
-      enum: [...USB_SERIAL_MODES],
-      enumNames: ['As set in AvNav', 'Use', 'Do not use']
-    },
-    imageTag: {
-      type: 'string',
-      title: 'AvNav image tag',
-      description: `Tag of ${IMAGE}: "latest" or a fixed build such as 20261112.`,
-      default: DEFAULT_TAG
-    },
     autoUpdate: {
       type: 'boolean',
       title: 'Update AvNav automatically',
       description:
-        'AvNav restarts briefly when a new version is installed.',
+        'AvNav restarts briefly for a new version, but not while the boat is moving.',
       default: true
     },
     syncRoutes: {
@@ -205,33 +179,48 @@ const schema = {
     accessRequest: {
       type: 'boolean',
       title: 'Sign in without a password',
-      description:
-        'Signal K asks an admin once to approve AvNav. Needs host ' +
-        'networking and the managed Signal K handler.',
+      description: 'Signal K asks an admin once to approve AvNav.',
       default: false
-    },
-    gatewayPort: {
-      type: 'integer',
-      title: 'Internal port for signing in',
-      description:
-        'Only reachable on this machine. Change it if another program uses it.',
-      default: DEFAULT_GATEWAY_PORT,
-      minimum: 1024,
-      maximum: 65535
     },
     handler: {
       type: 'object',
-      title: 'AvNav Signal K handler',
+      title: 'Connection to Signal K',
       properties: {
         manage: {
           type: 'boolean',
-          title: 'Manage Signal K handler',
+          title: 'Set up by this plugin',
           description:
-            'Master switch. When disabled, the plugin does not modify ' +
-            `${CONFIG_FILE}.`,
+            'AvNav gets position, instruments, AIS targets and charts from Signal K.',
           default: false
         },
-        ...HANDLER_FIELDS
+        sendWp: {
+          type: 'boolean',
+          title: 'Send waypoints',
+          description:
+            'Signal K gets the waypoint AvNav is navigating to. This replaces ' +
+            'a destination set in another app.',
+          default: true
+        },
+        alarms: {
+          type: 'boolean',
+          title: 'Exchange alarms',
+          description: 'AvNav shows alarms from Signal K, and the other way round.',
+          default: true
+        },
+        userName: {
+          type: 'string',
+          title: 'Signal K username',
+          description: 'A user with write permission.',
+          default: 'admin'
+        },
+        password: {
+          type: 'string',
+          title: 'Signal K password',
+          description:
+            'Leave empty to preserve the existing password. AvNav shows it to ' +
+            'anyone who can open AvNav, so use a separate Signal K user.',
+          default: ''
+        }
       }
     }
   }
@@ -292,62 +281,49 @@ async function devices(): Promise<string[]> {
   return ['/dev', ...buses.sort().slice(0, 1).map(bus => `${USB_DIR}/${bus}`)];
 }
 
+function avnavPort({ port = DEFAULT_PORT }: PluginOptions): number {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Invalid AvNav web port');
+  }
+  if (port === OCHARTS_PORT) {
+    throw new Error(`Port ${OCHARTS_PORT} is reserved for o-charts`);
+  }
+  return port;
+}
+
+function chosenDevices({ usbDevices }: PluginOptions): string[] {
+  return Array.isArray(usbDevices) ? validDevices(usbDevices) : [];
+}
+
+const needsDevices = (options: PluginOptions): boolean =>
+  Boolean(options.ocharts) ||
+  options.usbDevices === 'all' ||
+  chosenDevices(options).length > 0;
+
 async function containerConfig(
   options: PluginOptions,
   hostDataDir: string
 ): Promise<Record<string, unknown>> {
-  const config: Record<string, unknown> = {
+  const chosen = chosenDevices(options);
+
+  return {
     image: IMAGE,
     tag: options.imageTag?.trim() || DEFAULT_TAG,
-    volumes: { '/var/lib/avnav': hostDataDir }
+    volumes: { '/var/lib/avnav': hostDataDir },
+    networkMode: 'host',
+    ...(needsDevices(options) && {
+      devices: await devices(),
+      // AvNav does not run as root and needs the group for serial devices.
+      groupAdd: ['dialout']
+    }),
+    // AvNav only opens the names it finds itself, such as /dev/ttyUSB0, and
+    // those listed here.
+    ...(chosen.length > 0 && {
+      env: {
+        AVNAV_ADDSERIAL: chosen.map(id => `${SERIAL_DIR}/${id}`).join(',')
+      }
+    })
   };
-
-  if (options.hostNetwork) {
-    config.networkMode = 'host';
-  } else {
-    const port = options.port ?? DEFAULT_PORT;
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error('Invalid AvNav web port');
-    }
-
-    const address = options.bindAll ? '0.0.0.0' : '127.0.0.1';
-    config.ports = {
-      '8080/tcp': `${address}:${port}`,
-      ...(options.mapOchartsPort && { '8083/tcp': `${address}:8083` })
-    };
-  }
-
-  if (options.passDev) {
-    config.devices = await devices();
-    // AvNav does not run as root and needs the group for serial devices.
-    config.groupAdd = ['dialout'];
-  }
-
-  return config;
-}
-
-/** Names for the machine Signal K runs on, some only valid in a container. */
-const LOCAL_HOSTS = [
-  '',
-  'localhost',
-  '127.0.0.1',
-  'host.containers.internal',
-  'host.docker.internal'
-];
-
-function isLocalHost(options: PluginOptions): boolean {
-  const host = String(options.handler?.host ?? '').trim();
-  return LOCAL_HOSTS.includes(host);
-}
-
-/** In bridge mode AvNav cannot reach the loopback address of the host. */
-function usesGateway(options: PluginOptions): boolean {
-  return Boolean(
-    options.accessRequest &&
-      options.hostNetwork &&
-      options.handler?.manage &&
-      isLocalHost(options)
-  );
 }
 
 /** Same order as signalk-server; the installer sets PORT=80. */
@@ -355,46 +331,54 @@ function signalkPort(app: SignalKApp): number {
   return Number(process.env.PORT) || app.config?.settings?.port || 3000;
 }
 
-/**
- * An empty or local host means this Signal K server. Its port is known, and in
- * bridge mode localhost would be the AvNav container itself.
- */
-function resolveHandlerOptions(
+function connection(
   app: SignalKApp,
-  options: PluginOptions
-): HandlerOptions {
-  if (!isLocalHost(options)) {
-    return { ...options.handler, host: String(options.handler?.host).trim() };
-  }
+  { handler = {} }: PluginOptions,
+  gateway: Gateway | null
+): SignalKConnection {
+  const { sendWp = true, alarms = true } = handler;
+  return gateway
+    ? {
+        port: gateway.port,
+        sendWp,
+        alarms,
+        // Placeholders: AvNav does not send anything without a login. They also
+        // replace a real password entered before.
+        userName: 'plugin',
+        password: 'not-needed',
+        proxyCharts: true
+      }
+    : {
+        port: signalkPort(app),
+        sendWp,
+        alarms,
+        userName: handler.userName ?? 'admin',
+        password: handler.password ?? ''
+      };
+}
 
-  if (usesGateway(options)) {
-    return {
-      ...options.handler,
-      host: 'localhost',
-      port: options.gatewayPort ?? DEFAULT_GATEWAY_PORT,
-      // Placeholders: AvNav does not send anything without a login. They also
-      // replace a real password entered before.
-      userName: 'plugin',
-      password: 'not-needed',
-      // Browsers cannot reach the gateway, so AvNav has to fetch the tiles.
-      chartProxyMode: 'always'
-    };
+/** Opens the gateway on the first free port. */
+async function openFreeGateway(
+  target: number,
+  avoid: number,
+  getToken: () => string | null
+): Promise<Gateway> {
+  for (let port = GATEWAY_PORT; ; port++) {
+    if (port === avoid) continue;
+    try {
+      return await openGateway(port, target, getToken);
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== 'EADDRINUSE' || port >= GATEWAY_PORT + GATEWAY_PORTS) throw error;
+    }
   }
-
-  return {
-    ...options.handler,
-    host: options.hostNetwork ? 'localhost' : 'host.containers.internal',
-    // Same order as signalk-server; the installer sets PORT=80.
-    port: signalkPort(app)
-  };
 }
 
 /** Waits until AvNav has written its configuration on the first start. */
 async function waitForConfig(
   dataDir: string,
   signal: AbortSignal,
-  isReady: (xml: string) => boolean,
-  missing: string
+  isReady: (xml: string) => boolean
 ): Promise<string> {
   const file = path.join(dataDir, CONFIG_FILE);
   const deadline = Date.now() + 60_000;
@@ -409,7 +393,7 @@ async function waitForConfig(
     await sleep(1000, undefined, { signal });
   }
 
-  throw new Error(`${missing} in ${file}`);
+  throw new Error(`AvNav has not written its settings to ${file}`);
 }
 
 const runningOn = (port: number) => `AvNav running on port ${port}`;
@@ -490,6 +474,15 @@ export = (app: SignalKApp) => {
     });
   }
 
+  function isMoving(): boolean {
+    const speed = app.getSelfPath?.('navigation.speedOverGround');
+    return (
+      typeof speed?.value === 'number' &&
+      speed.value > MOVING_MS &&
+      Date.now() - Date.parse(speed.timestamp ?? '') < SPEED_MAX_AGE_MS
+    );
+  }
+
   /**
    * signalk-container regularly checks for a new image but does not replace the
    * container itself. That happens here, after each of its checks.
@@ -514,7 +507,8 @@ export = (app: SignalKApp) => {
       await sleep(UPDATE_POLL_MS, undefined, { signal, ref: false });
 
       const checked = lastCheck()?.lastSuccessfulCheckAt;
-      if (!checked || checked === handled) continue;
+      // Tried again every minute until the boat has stopped.
+      if (!checked || checked === handled || isMoving()) continue;
       handled = checked;
 
       await installUpdate(active);
@@ -554,17 +548,14 @@ export = (app: SignalKApp) => {
     signal.throwIfAborted();
     setStatus('Starting AvNav');
 
-    if (usesGateway(options)) {
+    const port = avnavPort(options);
+    if (options.accessRequest && options.handler?.manage) {
       const target = signalkPort(app);
       const current = (access ??= new Access(app.getDataDirPath(), message =>
         app.debug(message)
       ));
       await fs.mkdir(app.getDataDirPath(), { recursive: true });
-      const opened = await openGateway(
-        options.gatewayPort ?? DEFAULT_GATEWAY_PORT,
-        target,
-        () => current.token
-      );
+      const opened = await openFreeGateway(target, port, () => current.token);
       if (signal.aborted) {
         await opened.close();
         signal.throwIfAborted();
@@ -595,24 +586,29 @@ export = (app: SignalKApp) => {
       await manager.ensureRunning(CONTAINER_NAME, config);
       signal.throwIfAborted();
 
-      const usbSerial = options.usbSerial ?? 'keep';
-      if (usbSerial !== 'keep') {
-        await applyConfig(
-          manager,
-          dataDir,
-          await waitForConfig(dataDir, signal, isCompleteConfig, 'No configuration'),
-          xml => updateUsbSerialXml(xml, usbSerial)
-        );
-      }
+      const managed = options.handler?.manage ?? false;
+      const link = managed ? connection(app, options, gateway) : null;
+      const withDevices = needsDevices(options);
+      const update = (xml: string) => {
+        let updated = updatePortXml(xml, port);
+        if (options.usbDevices !== 'all') {
+          updated = updateUsbXml(updated, chosenDevices(options), withDevices);
+        }
+        return link ? updateHandlerXml(updated, link) : updated;
+      };
 
-      if (options.handler?.manage) {
-        const handler = resolveHandlerOptions(app, options);
-        await applyConfig(
-          manager,
-          dataDir,
-          await waitForConfig(dataDir, signal, hasHandler, 'No Signal K handler'),
-          xml => updateHandlerXml(xml, handler)
-        );
+      if (managed || withDevices || port !== DEFAULT_PORT) {
+        const isReady = (xml: string) =>
+          isCompleteConfig(xml) && (!managed || hasHandler(xml));
+        const xml = await waitForConfig(dataDir, signal, isReady);
+        await applyConfig(manager, dataDir, xml, update);
+      } else {
+        // Nothing to set, but settings from before may have to be undone.
+        const file = path.join(dataDir, CONFIG_FILE);
+        const xml = await fs.readFile(file, 'utf8').catch(() => '');
+        if (isCompleteConfig(xml)) {
+          await applyConfig(manager, dataDir, xml, update);
+        }
       }
     } finally {
       // Disabled during the start: the container must not keep running.
@@ -620,13 +616,10 @@ export = (app: SignalKApp) => {
     }
 
     signal.throwIfAborted();
-    const port = options.hostNetwork
-      ? DEFAULT_PORT
-      : (options.port ?? DEFAULT_PORT);
     setStatus(runningOn(port));
 
-    const localOnly = !options.hostNetwork && !options.bindAll;
-    const active: Running = { manager, config, port, localOnly, signal };
+    const autoUpdate = options.autoUpdate ?? true;
+    const active: Running = { manager, config, port, autoUpdate, signal };
     running = active;
 
     ensureStillRunning(active).catch((error: unknown) => {
@@ -648,7 +641,7 @@ export = (app: SignalKApp) => {
       }
     }
 
-    if (options.autoUpdate ?? true) {
+    if (autoUpdate) {
       followUpdates(active).catch((error: unknown) => {
         if (!signal.aborted) app.error(`Automatic update stopped: ${error}`);
       });
@@ -718,6 +711,7 @@ export = (app: SignalKApp) => {
       dongle,
       routes: running?.routes ?? null,
       access: gateway && access ? access.info : null,
+      updatesPaused: running?.autoUpdate === true && isMoving(),
       lastUpdateCheck:
         manager.updates.getLastResult(PLUGIN_ID)?.lastSuccessfulCheckAt ?? null
     };
@@ -727,11 +721,10 @@ export = (app: SignalKApp) => {
   async function webapp(): Promise<Record<string, unknown>> {
     if (!running) return { ready: false, text: status.text };
 
-    const { port, localOnly } = running;
+    const { port } = running;
     const { version } = await queryAvnav(port);
     return {
       port,
-      localOnly,
       ready: version !== null,
       text: status.failed ? status.text : 'Waiting for AvNav'
     };
@@ -747,7 +740,8 @@ export = (app: SignalKApp) => {
     uiSchema,
 
     // Signal K does not wait for start(), so enqueue() handles the errors.
-    start(options: PluginOptions = {}): void {
+    start(saved: unknown = {}): void {
+      const options = migrateOptions(saved);
       enabled = true;
       abort = new AbortController();
       const { signal } = abort;
@@ -789,7 +783,23 @@ export = (app: SignalKApp) => {
         };
 
       (router.access?.('readonly') ?? router).get('/webapp', answer(webapp));
-      router.get('/schema', answer(async () => schema));
+      router.get(
+        '/usb',
+        answer(async () => ({
+          devices: await listDevices(globalThis.__signalk_containerManager ?? {})
+        }))
+      );
+      router.get(
+        '/versions',
+        answer(async () => ({ versions: await listVersions(IMAGE) }))
+      );
+      // The saved settings may be from an earlier version.
+      router.post('/settings', (req, res) =>
+        answer(async () => ({
+          properties: schema.properties,
+          options: migrateOptions(req.body)
+        }))(req, res)
+      );
       router.get('/state', answer(snapshot));
       router.get(
         '/log',

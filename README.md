@@ -38,9 +38,11 @@ With npm 12 or newer, add `--allow-git=all`. Then restart Signal K.
 ### First start
 
 Enable the plugin under *Server → Plugin Config → AvNav Daily Container*. The
-first start downloads about 300 MB. Then set *Reachable from* to *Whole network*
-to open AvNav from other devices, and press *Open AvNav*. AvNav is also listed
+first start downloads about 300 MB. Then press *Open AvNav*. AvNav is also listed
 under *Webapps* in Signal K.
+
+AvNav uses host networking and has no login: every device on your network can
+open it.
 
 ## Settings
 
@@ -49,16 +51,29 @@ and offers *Open AvNav*, *Update now* and *Show log*.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| Reachable from | only this device | *Whole network* uses host networking with the fixed port 8080 (o-charts 8083); the other two choices use bridge networking |
-| AvNav web port | `8080` | not with *Whole network (recommended)* |
-| Open port 8083 | off | needed for o-charts, not with *Whole network (recommended)* |
 | Set up by this plugin | off | connect AvNav to Signal K, see below |
+| Send waypoints | on | Signal K gets the waypoint AvNav is navigating to; this replaces a destination set in another app |
+| Exchange alarms | on | in both directions |
+| Sign in | username and password | or without a password, see below |
 | Sync routes with Signal K | off | see below |
+| o-charts | off | for o-charts and its USB dongle, see below |
+| USB devices | none | the GPS, AIS and NMEA devices AvNav reads itself, see below |
 | Update AvNav automatically | on | see below |
-| Access to devices (/dev) | off | for o-charts, see below, and devices connected to AvNav |
-| USB serial devices in AvNav | as set in AvNav | *Do not use* leaves them to other programs, see below |
-| AvNav image tag | `latest` | or a fixed build such as `20261112` |
+| AvNav version | newest | or a fixed build; the list comes from Docker Hub |
+| AvNav web port | `8080` | o-charts always uses 8083 |
 | AvNav data directory | `avnav-data` | relative to `~/.signalk/plugin-config-data/signalk-avnav-container/`, or absolute |
+
+### Updating from a version before 0.10
+
+Your settings are converted. What is different:
+
+- AvNav is always reachable from the whole network. *Only this Signal K device* no
+  longer exists.
+- AvNav always connects to the Signal K server that runs this plugin.
+- Position, instruments, AIS targets and charts are always read. Turning off AIS
+  targets or charts made AvNav (up to image `20261112`) ask for them every second.
+- The advanced connection settings are gone from the panel. AvNav keeps their
+  values, and you can change them in AvNav.
 
 ### Start and stop
 
@@ -70,44 +85,44 @@ the plugin.
 signalk-container checks shortly after the start, and then at its own interval
 (set there, 24 hours by default), whether the chosen tag has a newer image, and
 downloads it. This plugin then replaces the container. AvNav is unavailable for a
-moment while that happens, also under way. Data and settings are kept. Without
+moment while that happens, so the plugin waits while the boat is moving (speed over
+ground above 1 kn). *Update now* does not wait. Data and settings are kept. Without
 internet, the installed version keeps running. If background update checks are
 disabled in signalk-container, there are no automatic updates.
 
 ### Connection to Signal K
 
-With *Set up by this plugin* the plugin writes its settings to the
-`<AVNSignalKHandler>` entry of `avnav_server.xml`, overriding what was set in
-AvNav itself. AvNav is only restarted for this when something changes. The
-previous file is kept as `backups/avnav_server.xml.bak`.
+With *Set up by this plugin* the plugin writes the settings of the panel to the
+`<AVNSignalKHandler>` entry of `avnav_server.xml`. Everything else there, such as
+priority or filters for notifications, can be changed in AvNav. AvNav is only
+restarted when something changes. The previous file is kept as
+`backups/avnav_server.xml.bak`.
 
-- Leave **Signal K host** empty for the Signal K server that runs this plugin. Its
-  port is then detected as well.
 - If AIS, charts or position fail with `HTTP Error 401`, enable *Allow Readonly
   Access* under *Security → Settings* in Signal K. AvNav reads data without its
   login and only uses it for sending. Everyone on your network can then read
   Signal K data without logging in.
-- Without *Sign in without a password*, **Send waypoints and alarms** needs the username and password of a Signal K user with write
-  permission, because AvNav cannot read Signal K's credentials from inside its
-  container. The password is stored in plain text in the plugin configuration
-  and in `avnav_server.xml`, and AvNav's status API returns it to everyone who can
-  open AvNav. Use a separate Signal K user instead of your admin account.
+- *With username and password*, sending waypoints and alarms needs a Signal K user
+  with write permission, because AvNav cannot read Signal K's credentials from
+  inside its container. The password is stored in plain text in the plugin
+  configuration and in `avnav_server.xml`, and AvNav's status API returns it to
+  everyone who can open AvNav. Use a separate Signal K user instead of your admin
+  account.
 
 ### Signing in without a password
 
 AvNav reads Signal K without a login and needs a username and password to send
-anything. With *Sign in without a password* the plugin asks Signal K for access
+anything. With *Sign in: Without a password* the plugin asks Signal K for access
 instead:
 
-1. Set *Reachable from* to *Whole network (recommended)*, turn on *Set up by this
-   plugin* and *Sign in without a password*, and save.
+1. Turn on *Set up by this plugin*, set *Sign in* to *Without a password*, and save.
 2. Approve *AvNav* in Signal K under *Security → Access Requests*. The panel shows
    whether that worked.
 3. If no other device reads Signal K without a login, turn off *Allow Readonly
    Access* under *Security → Settings*.
 
 AvNav then talks to a small gateway in this plugin, which adds the access token.
-It listens on port 3081 of this machine only (*Internal port for signing in*) and
+It listens on this machine only, on port 3081 or the next free one, and
 passes on just what AvNav's Signal K connection needs. The token is stored in
 `plugin-config-data/signalk-avnav-container/access-token.json`, not in AvNav. To
 withdraw it, remove the device under *Security → Devices*.
@@ -116,7 +131,7 @@ withdraw it, remove the device under *Security → Devices*.
   read vessel data, AIS targets, notifications and charts of Signal K through
   AvNav's built-in proxy, but not change anything in Signal K that way.
 - The *SignalK* button inside AvNav points to the gateway and does not work.
-- Going back to a password: turn the option off and enter username and password
+- Going back to a password: change *Sign in* and enter username and password
   again.
 
 ### Route sync
@@ -136,10 +151,9 @@ with its built-in plugin *Resources Provider*, which has to be enabled.
 
 ### o-charts and the USB dongle
 
-1. Turn on *Access to devices (/dev)*. AvNav's o-charts plugin crashes again and
-   again if it cannot see any USB devices, even without a dongle.
-2. Without *Whole network (recommended)*, also turn on *Open port 8083*.
-3. For a USB dongle, allow access to it on the host (not in a container):
+1. Turn on *o-charts*. AvNav's o-charts plugin crashes again and again if it cannot
+   see any USB devices, even without a dongle.
+2. For a USB dongle, allow access to it on the host (not in a container):
 
    ```sh
    echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="1547", ATTR{idProduct}=="1000", MODE="0666"' | sudo tee /etc/udev/rules.d/98-sglock.rules
@@ -151,19 +165,23 @@ with its built-in plugin *Resources Provider*, which has to be enabled.
 
 While the dongle is plugged in, the panel shows whether AvNav may use it.
 
-### Zigbee dongles and other USB serial devices
+### USB devices
 
-With *Access to devices (/dev)*, AvNav opens every USB serial device it finds and
-tries to read NMEA data from it. A Zigbee dongle used by Zigbee2MQTT then stops
-working. Set *USB serial devices in AvNav* to *Do not use* and save. The plugin turns off
-the `<AVNUsbSerialReader>` entry of `avnav_server.xml` and restarts AvNav once. Then unplug
-the Zigbee dongle, plug it in again and restart Zigbee2MQTT.
+The panel lists the USB serial devices that are plugged in. AvNav only reads those
+you choose, so a Zigbee dongle used by Zigbee2MQTT is left alone. Leave out devices
+Signal K reads itself, too.
 
-- An o-charts USB dongle keeps working, it is not a serial device.
-- AvNav then also ignores a GPS or AIS receiver connected by USB. Connect it to
-  Signal K instead.
-- `allowUnknown="false"` in AvNav is not enough: up to image `20261112`, AvNav opens
-  the devices nevertheless.
+- Each chosen device gets its own `<AVNSerialReader>` in AvNav, which finds the baud
+  rate itself. You can change its settings there. The device is recognized in every
+  USB port.
+- AvNav's `<AVNUsbSerialReader>`, which opens every device it finds, is turned off.
+  `allowUnknown="false"` is not enough: up to image `20261112`, AvNav opens the
+  devices nevertheless.
+- After updating from a version before 0.10, AvNav may still open every device.
+  The panel then says so; press *Choose devices* and save.
+- If AvNav used a Zigbee dongle before, unplug it, plug it in again and restart
+  Zigbee2MQTT.
+- If Signal K runs in a container, the list needs signalk-container 1.30 or newer.
 
 ### Data directory when Signal K runs in a container
 
@@ -178,7 +196,8 @@ npm install
 npm test
 ```
 
-`src/handler.ts` and `src/usbserial.ts` edit `avnav_server.xml`, `src/index.ts` controls the container and
+`src/avnavconfig.ts` edits `avnav_server.xml`, `src/options.ts` converts settings of
+earlier versions, `src/index.ts` controls the container and
 `public/remoteEntry.js` is the configuration panel. `public/index.html` is the
 entry under *Webapps* and forwards to AvNav.
 

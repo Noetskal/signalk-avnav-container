@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import { escapeXml, unescapeXml } from './handler';
+import { escapeXml, unescapeXml } from './xml';
 
 /** What AvNav and Signal K both know about a route. */
 export interface RoutePoint {
