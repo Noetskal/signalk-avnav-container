@@ -2,8 +2,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+import { Access } from './access';
 import { queryAvnav } from './avnav';
 import { dongleCommand, parseDongle, type DongleState } from './dongle';
+import { openGateway, type Gateway } from './gateway';
 import {
   CONFIG_FILE,
   HANDLER_FIELDS,
@@ -18,16 +20,19 @@ import {
   USB_SERIAL_MODES,
   type UsbSerialMode
 } from './usbserial';
+import { RouteSync, type ResourcesApi } from './routesync';
 
 const PLUGIN_ID = 'signalk-avnav-container';
 const CONTAINER_NAME = 'avnav';
 const IMAGE = 'xfreex/avnav-daily';
 const DEFAULT_TAG = 'latest';
 const DEFAULT_PORT = 8080;
+const DEFAULT_GATEWAY_PORT = 3081;
 const DEFAULT_DATA_DIR = 'avnav-data';
 const USB_DIR = '/dev/bus/usb';
 // The panel asks every 3 s; each check starts a process in the container.
 const DONGLE_CHECK_MS = 10_000;
+const ROUTE_SYNC_MS = 15_000;
 const UPDATE_POLL_MS = 60_000;
 // Longer than the 10 s the runtime gives a container to stop.
 const STOP_GRACE_MS = 20_000;
@@ -42,6 +47,9 @@ interface PluginOptions {
   usbSerial?: UsbSerialMode;
   imageTag?: string;
   autoUpdate?: boolean;
+  syncRoutes?: boolean;
+  accessRequest?: boolean;
+  gatewayPort?: number;
   handler?: HandlerOptions;
 }
 
@@ -78,6 +86,8 @@ interface SignalKApp {
   setPluginStatus(message: string): void;
   setPluginError(message: string): void;
   getDataDirPath(): string;
+  /** Missing in servers before 2.0. */
+  resourcesApi?: ResourcesApi;
   config?: { settings?: { port?: number } };
 }
 
@@ -106,6 +116,7 @@ interface Running {
   port: number;
   localOnly: boolean;
   signal: AbortSignal;
+  routes?: { synced: number; error: string | null };
   dongle?: { checkedAt: number; state: Promise<DongleState> };
 }
 
@@ -182,6 +193,31 @@ const schema = {
       description:
         'AvNav restarts briefly when a new version is installed.',
       default: true
+    },
+    syncRoutes: {
+      type: 'boolean',
+      title: 'Sync routes with Signal K',
+      description:
+        'Routes saved in AvNav appear in Signal K apps such as Freeboard, and ' +
+        'the other way round. Nothing is deleted.',
+      default: false
+    },
+    accessRequest: {
+      type: 'boolean',
+      title: 'Sign in without a password',
+      description:
+        'Signal K asks an admin once to approve AvNav. Needs host ' +
+        'networking and the managed Signal K handler.',
+      default: false
+    },
+    gatewayPort: {
+      type: 'integer',
+      title: 'Internal port for signing in',
+      description:
+        'Only reachable on this machine. Change it if another program uses it.',
+      default: DEFAULT_GATEWAY_PORT,
+      minimum: 1024,
+      maximum: 65535
     },
     handler: {
       type: 'object',
@@ -290,6 +326,35 @@ async function containerConfig(
   return config;
 }
 
+/** Names for the machine Signal K runs on, some only valid in a container. */
+const LOCAL_HOSTS = [
+  '',
+  'localhost',
+  '127.0.0.1',
+  'host.containers.internal',
+  'host.docker.internal'
+];
+
+function isLocalHost(options: PluginOptions): boolean {
+  const host = String(options.handler?.host ?? '').trim();
+  return LOCAL_HOSTS.includes(host);
+}
+
+/** In bridge mode AvNav cannot reach the loopback address of the host. */
+function usesGateway(options: PluginOptions): boolean {
+  return Boolean(
+    options.accessRequest &&
+      options.hostNetwork &&
+      options.handler?.manage &&
+      isLocalHost(options)
+  );
+}
+
+/** Same order as signalk-server; the installer sets PORT=80. */
+function signalkPort(app: SignalKApp): number {
+  return Number(process.env.PORT) || app.config?.settings?.port || 3000;
+}
+
 /**
  * An empty or local host means this Signal K server. Its port is known, and in
  * bridge mode localhost would be the AvNav container itself.
@@ -298,17 +363,29 @@ function resolveHandlerOptions(
   app: SignalKApp,
   options: PluginOptions
 ): HandlerOptions {
-  const host = String(options.handler?.host ?? '').trim();
-  if (!['', 'localhost', '127.0.0.1'].includes(host)) {
-    return { ...options.handler, host };
+  if (!isLocalHost(options)) {
+    return { ...options.handler, host: String(options.handler?.host).trim() };
+  }
+
+  if (usesGateway(options)) {
+    return {
+      ...options.handler,
+      host: 'localhost',
+      port: options.gatewayPort ?? DEFAULT_GATEWAY_PORT,
+      // Placeholders: AvNav does not send anything without a login. They also
+      // replace a real password entered before.
+      userName: 'plugin',
+      password: 'not-needed',
+      // Browsers cannot reach the gateway, so AvNav has to fetch the tiles.
+      chartProxyMode: 'always'
+    };
   }
 
   return {
     ...options.handler,
     host: options.hostNetwork ? 'localhost' : 'host.containers.internal',
     // Same order as signalk-server; the installer sets PORT=80.
-    port:
-      Number(process.env.PORT) || app.config?.settings?.port || 3000
+    port: signalkPort(app)
   };
 }
 
@@ -342,6 +419,8 @@ export = (app: SignalKApp) => {
   let abort = new AbortController();
   let current: Promise<void> = Promise.resolve();
   let running: Running | null = null;
+  let access: Access | null = null;
+  let gateway: Gateway | null = null;
   let status = { text: 'Not started', failed: false };
 
   function setStatus(text: string): void {
@@ -470,8 +549,32 @@ export = (app: SignalKApp) => {
     options: PluginOptions,
     signal: AbortSignal
   ): Promise<void> {
+    await gateway?.close();
+    gateway = null;
     signal.throwIfAborted();
     setStatus('Starting AvNav');
+
+    if (usesGateway(options)) {
+      const target = signalkPort(app);
+      const current = (access ??= new Access(app.getDataDirPath(), message =>
+        app.debug(message)
+      ));
+      await fs.mkdir(app.getDataDirPath(), { recursive: true });
+      const opened = await openGateway(
+        options.gatewayPort ?? DEFAULT_GATEWAY_PORT,
+        target,
+        () => current.token
+      );
+      if (signal.aborted) {
+        await opened.close();
+        signal.throwIfAborted();
+      }
+      gateway = opened;
+      current.onChange = opened.dropStreams;
+      current.run(`http://127.0.0.1:${target}`, signal).catch(() => {
+        // Only ends when the plugin stops.
+      });
+    }
 
     const manager = await getManager(signal);
     const dataDir = path.resolve(
@@ -523,17 +626,58 @@ export = (app: SignalKApp) => {
     setStatus(runningOn(port));
 
     const localOnly = !options.hostNetwork && !options.bindAll;
-    const active = { manager, config, port, localOnly, signal };
+    const active: Running = { manager, config, port, localOnly, signal };
     running = active;
 
     ensureStillRunning(active).catch((error: unknown) => {
       if (!signal.aborted) app.error(`Container check failed: ${error}`);
     });
 
+    if (options.syncRoutes) {
+      if (app.resourcesApi) {
+        const sync = new RouteSync(
+          path.join(dataDir, 'routes'),
+          app.getDataDirPath(),
+          app.resourcesApi
+        );
+        followRoutes(active, sync).catch(() => {
+          // Only ends when the plugin stops.
+        });
+      } else {
+        active.routes = { synced: 0, error: 'Signal K 2.0 or newer is needed' };
+      }
+    }
+
     if (options.autoUpdate ?? true) {
       followUpdates(active).catch((error: unknown) => {
         if (!signal.aborted) app.error(`Automatic update stopped: ${error}`);
       });
+    }
+  }
+
+  async function followRoutes(
+    active: Running,
+    sync: RouteSync
+  ): Promise<void> {
+    let logged = '';
+    for (;;) {
+      let error: string | null = null;
+      try {
+        const { synced, problems } = await sync.sync();
+        error = problems.join('; ') || null;
+        active.routes = { synced, error };
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        error = /^ENOENT.*scandir/.test(message)
+          ? 'Waiting for AvNav to create its routes folder'
+          : /^No provider/.test(message)
+          ? 'The plugin "Resources Provider (built-in)" is not enabled in Signal K'
+          : message;
+        active.routes = { synced: 0, error };
+      }
+      if (error && error !== logged) app.debug(`Route sync: ${error}`);
+      logged = error ?? '';
+      await sleep(ROUTE_SYNC_MS, undefined, { signal: active.signal, ref: false });
     }
   }
 
@@ -572,6 +716,8 @@ export = (app: SignalKApp) => {
       port,
       ...avnav,
       dongle,
+      routes: running?.routes ?? null,
+      access: gateway && access ? access.info : null,
       lastUpdateCheck:
         manager.updates.getLastResult(PLUGIN_ID)?.lastSuccessfulCheckAt ?? null
     };
@@ -612,19 +758,22 @@ export = (app: SignalKApp) => {
     async stop({ reason }: { reason?: string } = {}): Promise<void> {
       abort.abort();
       running = null;
+      const closing = gateway?.close();
+      gateway = null;
       const manager = globalThis.__signalk_containerManager;
       manager?.updates.unregister(PLUGIN_ID);
 
       // Saving the settings calls start() right after this; ensureRunning then
       // replaces the container itself if necessary.
-      if (reason === 'restart') return;
+      if (reason === 'restart') return closing;
 
       // AvNav keeps running while the server restarts. Stopping it takes longer
       // than the server has for its shutdown.
-      if (reason === 'shutdown') return;
+      if (reason === 'shutdown') return closing;
 
       enabled = false;
       status = { text: 'Stopped', failed: false };
+      await closing;
       await manager?.stop(CONTAINER_NAME);
     },
 

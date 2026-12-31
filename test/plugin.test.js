@@ -120,6 +120,42 @@ test('USB serial devices are left alone when set', async t => {
   }
 });
 
+test('without a password AvNav only knows the gateway', async t => {
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('not started');
+  });
+  const { dir, start } = await setup(t);
+  const file = path.join(dir, 'avnav-data', 'avnav_server.xml');
+  await fs.mkdir(path.dirname(file));
+  await fs.writeFile(file, '<AVNServer><AVNSignalKHandler password="old"/></AVNServer>');
+
+  const gatewayPort = 20000 + (process.pid % 10000);
+  // The host an earlier version of the plugin asked for.
+  const handler = {
+    manage: true,
+    host: 'host.containers.internal',
+    userName: 'admin',
+    password: 'secret'
+  };
+  await start({ hostNetwork: true, accessRequest: true, gatewayPort, handler });
+  const xml = await fs.readFile(file, 'utf8');
+  assert.match(xml, new RegExp(`port="${gatewayPort}" host="localhost"`));
+  assert.match(xml, /chartProxyMode="always"/);
+  assert.doesNotMatch(xml, /old|secret|admin/);
+  assert.equal((await fetchStatus(gatewayPort)), 403);
+});
+
+function fetchStatus(port) {
+  return new Promise((resolve, reject) => {
+    require('node:http')
+      .get({ host: '127.0.0.1', port, path: '/' }, res => {
+        res.resume();
+        resolve(res.statusCode);
+      })
+      .on('error', reject);
+  });
+}
+
 test('disabling during the start leaves no container running', async t => {
   let release;
   const { plugin, names, calls } = await setup(t, {
@@ -261,6 +297,8 @@ test('panel state shows AvNav without passing on the password', async t => {
     signalk: [{ name: 'main', status: 'NMEA', info: 'connected' }],
     ochartsFailing: true,
     dongle: 'locked',
+    routes: null,
+    access: null,
     lastUpdateCheck: null
   });
   assert.deepEqual((await request('GET /log')).body, { lines: ['line'] });

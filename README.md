@@ -53,6 +53,7 @@ and offers *Open AvNav*, *Update now* and *Show log*.
 | AvNav web port | `8080` | not with *Whole network (recommended)* |
 | Open port 8083 | off | needed for o-charts, not with *Whole network (recommended)* |
 | Set up by this plugin | off | connect AvNav to Signal K, see below |
+| Sync routes with Signal K | off | see below |
 | Update AvNav automatically | on | see below |
 | Access to devices (/dev) | off | for o-charts, see below, and devices connected to AvNav |
 | USB serial devices in AvNav | as set in AvNav | *Do not use* leaves them to other programs, see below |
@@ -86,11 +87,52 @@ previous file is kept as `backups/avnav_server.xml.bak`.
   Access* under *Security → Settings* in Signal K. AvNav reads data without its
   login and only uses it for sending. Everyone on your network can then read
   Signal K data without logging in.
-- **Send waypoints and alarms** needs the username and password of a Signal K user with write
+- Without *Sign in without a password*, **Send waypoints and alarms** needs the username and password of a Signal K user with write
   permission, because AvNav cannot read Signal K's credentials from inside its
   container. The password is stored in plain text in the plugin configuration
   and in `avnav_server.xml`, and AvNav's status API returns it to everyone who can
   open AvNav. Use a separate Signal K user instead of your admin account.
+
+### Signing in without a password
+
+AvNav reads Signal K without a login and needs a username and password to send
+anything. With *Sign in without a password* the plugin asks Signal K for access
+instead:
+
+1. Set *Reachable from* to *Whole network (recommended)*, turn on *Set up by this
+   plugin* and *Sign in without a password*, and save.
+2. Approve *AvNav* in Signal K under *Security → Access Requests*. The panel shows
+   whether that worked.
+3. If no other device reads Signal K without a login, turn off *Allow Readonly
+   Access* under *Security → Settings*.
+
+AvNav then talks to a small gateway in this plugin, which adds the access token.
+It listens on port 3081 of this machine only (*Internal port for signing in*) and
+passes on just what AvNav's Signal K connection needs. The token is stored in
+`plugin-config-data/signalk-avnav-container/access-token.json`, not in AvNav. To
+withdraw it, remove the device under *Security → Devices*.
+
+- AvNav itself has no login. Whoever can open AvNav sees its data and can also
+  read vessel data, AIS targets, notifications and charts of Signal K through
+  AvNav's built-in proxy, but not change anything in Signal K that way.
+- The *SignalK* button inside AvNav points to the gateway and does not work.
+- Going back to a password: turn the option off and enter username and password
+  again.
+
+### Route sync
+
+With *Sync routes with Signal K* the plugin compares AvNav's routes with those in
+Signal K every 15 seconds and copies what is new or changed. Signal K stores routes
+with its built-in plugin *Resources Provider*, which has to be enabled.
+
+- Nothing is deleted. A route deleted on one side stays on the other and does not
+  come back; delete it on both sides to get rid of it.
+- If a route was changed on both sides, the newer version wins. The older one is
+  kept as a route named *… (old 2026-05-01)*.
+- Renaming is not carried over. AvNav saves a renamed route as a new one.
+- Position and name of the points are synced, plus the route name for new routes.
+- The route AvNav is navigating by is not changed until navigation has ended.
+- GPX files with several routes, tracks or waypoints are left out.
 
 ### o-charts and the USB dongle
 
