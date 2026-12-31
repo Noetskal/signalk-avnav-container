@@ -322,6 +322,11 @@ test('panel state shows AvNav without passing on the password', async t => {
     updatesPaused: false,
     lastUpdateCheck: null
   });
+  // This machine may have devices of its own.
+  const { readdir } = fs;
+  t.mock.method(fs, 'readdir', async (dir, ...rest) =>
+    dir === '/dev/serial/by-id' ? [] : readdir(dir, ...rest)
+  );
   assert.deepEqual((await request('GET /usb')).body, {
     devices: [{ id: 'usb-GPS-if00', title: 'GPS', radio: false }]
   });
